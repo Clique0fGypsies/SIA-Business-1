@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sia-signal-sync"
+version = "0.1.0"
+description = "Select Intelligence Analytics (SIA) — Signal 24h Daily Sale-Records & Distress Sync Engine"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+sia-signal-sync = "sia_signal_sync.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sia_signal_sync*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
