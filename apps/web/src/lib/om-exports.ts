@@ -117,9 +117,21 @@ export async function buildOmDocxBuffer(
 
     heading("1. Executive Thesis & Return Matrix"),
     bodyPara(
-      `${view.headlineBasisLabel}: ${fmtUsd0(view.headlineBasisValue)} | Normalized Year 1 NOI: ${fmtUsd0(yr1Noi)} -> Year 2 Stabilized NOI: ${fmtUsd0(yr2Noi)}.`,
-      "Capitalization & Cash Flow:",
+      deal.narrativeOverrides?.customThesis ||
+        `${view.headlineBasisLabel}: ${fmtUsd0(view.headlineBasisValue)} | Normalized Year 1 NOI: ${fmtUsd0(yr1Noi)} -> Year 2 Stabilized NOI: ${fmtUsd0(yr2Noi)}.`,
+      "Executive Thesis & Capitalization:",
     ),
+    ...(deal.narrativeOverrides?.customHighlight
+      ? [bodyPara(deal.narrativeOverrides.customHighlight, "Sponsor Highlight:")]
+      : []),
+    ...(deal.narrativeOverrides?.contactName || deal.narrativeOverrides?.contactEmail
+      ? [
+          bodyPara(
+            `${deal.narrativeOverrides?.contactName ?? "Sponsor Team"} | ${deal.narrativeOverrides?.contactEmail ?? ""} | ${deal.narrativeOverrides?.contactPhone ?? ""}`,
+            "Deal Contact:",
+          ),
+        ]
+      : []),
     makeTable(
       ["Metric", "At Ask ($1.00M)", view.hideBuyerCeilings ? "Pro Forma Stabilized" : "At SIA Target ($825K)", "Self-Managed", "Hurdle", "Verdict"],
       deal.returnMatrix.map((r) => [

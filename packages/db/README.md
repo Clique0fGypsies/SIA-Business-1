@@ -5,6 +5,7 @@ PostgreSQL + PostGIS + Row Level Security (RLS) schema for **Select Intelligence
 ## Files
 
 - `migrations/001_sia_core_schema.sql` — idempotent-friendly core schema, PostGIS indexes, helper functions, embargo trigger, and `ENABLE` + `FORCE` RLS policies.
+- `migrations/002_sia_ops_and_deals.sql` — Phase 4 persistence tables (`sia_ops_state`, `sia_deal_workspaces`, `sia_field_notes`, `sia_stripe_entitlements`) with `ENABLE` + `FORCE` RLS and `anon` revoked.
 - `tests/rls_smoke.sql` — transactional RLS smoke test using `set local role` and `request.jwt.claims`.
 - `seed/dev_seed.sql` — minimal local development seed data.
 
@@ -20,6 +21,10 @@ PostgreSQL + PostGIS + Row Level Security (RLS) schema for **Select Intelligence
 | `sia_owners` | Multi-tenant shelf | Entity-to-UBO resolution records with the same visibility model as `sia_comps`. |
 | `sia_screen_jobs` | Strict tenant | Uploaded OMs/rent rolls, processing status, F21 truth score, and forensic JSON result. |
 | `connector_health_logs` | Ops / Admin | County/vendor connector health, schema-drift fields, circuit breaker state, and latency. |
+| `sia_ops_state` | Ops / Admin (singleton or org) | Principal First-Look embargo config (`0/24/48h`), refund decisions, monthly checklist, and manual sync timestamp. |
+| `sia_deal_workspaces` | Strict tenant | Saved deal workspaces bridging `/signal`, `/screener`, and `/om-generator` (`screener_payload`, `om_payload`, `field_notes`). |
+| `sia_field_notes` | Strict tenant | Persisted Drive-By / Tour Mode parcel notes keyed by `(org_id, target_key)`. |
+| `sia_stripe_entitlements` | Strict tenant (webhook-managed) | Stripe subscription status and Quick Screen / Deep Dive credit ledger (`service_role` write, org read). |
 
 ## ERD
 
@@ -30,7 +35,12 @@ erDiagram
   ORGANIZATIONS ||--o{ SIA_COMPS : "org_id (nullable)"
   ORGANIZATIONS ||--o{ SIA_OWNERS : "org_id (nullable)"
   ORGANIZATIONS ||--o{ SIA_SCREEN_JOBS : "org_id"
+  ORGANIZATIONS ||--o| SIA_OPS_STATE : "org_id (nullable)"
+  ORGANIZATIONS ||--o{ SIA_DEAL_WORKSPACES : "org_id"
+  ORGANIZATIONS ||--o{ SIA_FIELD_NOTES : "org_id"
+  ORGANIZATIONS ||--o| SIA_STRIPE_ENTITLEMENTS : "org_id"
   SIA_DAILY_SALES ||--o{ SIA_COMPS : "source_daily_sale_id"
+  SIA_SIGNALS ||--o{ SIA_DEAL_WORKSPACES : "source_signal_id"
 
   ORGANIZATIONS {
     uuid id PK
@@ -93,11 +103,34 @@ erDiagram
     connector_status status
     circuit_state circuit_state
   }
+  SIA_OPS_STATE {
+    uuid id PK
+    uuid org_id FK
+    smallint embargo_hours
+    timestamptz last_manual_sync_at
+  }
+  SIA_DEAL_WORKSPACES {
+    uuid id PK
+    uuid org_id FK
+    uuid source_signal_id FK
+    text title
+  }
+  SIA_FIELD_NOTES {
+    uuid id PK
+    uuid org_id FK
+    text target_key
+  }
+  SIA_STRIPE_ENTITLEMENTS {
+    uuid id PK
+    uuid org_id FK
+    text plan_key
+    text status
+  }
 ```
 
 ## RLS Matrix (Table × Role)
 
-`anon` has **all privileges revoked** on every table. `service_role` has full read/write access on every table. RLS is both `ENABLED` and `FORCED` on all 8 tables.
+`anon` has **all privileges revoked** on every table. `service_role` has full read/write access on every table. RLS is both `ENABLED` and `FORCED` on all 12 tables.
 
 | Table | `viewer` | `analyst` | `principal` | `admin` / `owner` | `service_role` |
 |---|---|---|---|---|---|
@@ -109,6 +142,10 @@ erDiagram
 | `sia_owners` | Select `public_benchmark` | Select `public_benchmark`; insert/update own org | Select `public_benchmark` + own org `principal_only`; insert/update/delete own org | Select `public_benchmark` + own org `principal_only`; insert/update/delete own org | Full |
 | `sia_screen_jobs` | Select own org (**read-only**) | Select/insert/update own org | Select/insert/update own org | Select/insert/update/delete own org | Full |
 | `connector_health_logs` | None | None | None | Select all | Full |
+| `sia_ops_state` | None | None | None | Select/insert/update own org (`owner` delete) | Full (incl. platform singleton) |
+| `sia_deal_workspaces` | Select own org (**read-only**) | Select/insert/update own org | Select/insert/update own org | Select/insert/update/delete own org | Full |
+| `sia_field_notes` | Select own org (**read-only**) | Select/insert/update/own-delete own org | Select/insert/update/own-delete own org | Select/insert/update/delete own org | Full |
+| `sia_stripe_entitlements` | Select own org (**read-only**) | Select own org (**read-only**) | Select own org (**read-only**) | Select own org (**read-only**) | Full (webhook writer) |
 
 ## Principal First-Look Embargo Logic
 
@@ -143,6 +180,7 @@ supabase db push
 ### With `psql`
 ```bash
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/db/migrations/001_sia_core_schema.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/db/migrations/002_sia_ops_and_deals.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/db/seed/dev_seed.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/db/tests/rls_smoke.sql
 ```

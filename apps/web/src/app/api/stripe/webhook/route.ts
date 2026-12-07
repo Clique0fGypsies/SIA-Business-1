@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
+import { getSupabaseAdmin } from "@/lib/workspace-store";
 
 export const runtime = "nodejs";
 
@@ -48,12 +49,51 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid Stripe webhook signature." }, { status: 400 });
   }
 
-  const event = JSON.parse(rawBody) as { id?: string; type?: string };
+  const event = JSON.parse(rawBody) as {
+    id?: string;
+    type?: string;
+    data?: {
+      object?: {
+        customer?: string;
+        subscription?: string;
+        status?: string;
+        metadata?: { plan_key?: string; org_id?: string };
+      };
+    };
+  };
 
-  // Phase 1 webhook receiver: signature-verified event routing hook for Supabase entitlements.
+  const obj = event.data?.object;
+  const supabase = getSupabaseAdmin();
+  let entitlementUpserted = false;
+
+  if (supabase && obj?.customer) {
+    const planKey = obj.metadata?.plan_key || "operator_bundle";
+    const isQuick = planKey === "quick_screen";
+    const isDeep = planKey === "deep_dive";
+    try {
+      const { error } = await supabase.from("sia_stripe_entitlements").upsert(
+        {
+          org_id: obj.metadata?.org_id || null,
+          stripe_customer_id: obj.customer,
+          stripe_subscription_id: obj.subscription || null,
+          plan_key: planKey,
+          status: obj.status || (event.type === "customer.subscription.deleted" ? "canceled" : "active"),
+          quick_screen_credits: isQuick ? 1 : planKey === "operator_bundle" ? 999 : 0,
+          deep_dive_credits: isDeep ? 1 : planKey === "operator_bundle" ? 3 : 0,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "stripe_customer_id" },
+      );
+      entitlementUpserted = !error;
+    } catch {
+      entitlementUpserted = false;
+    }
+  }
+
   return NextResponse.json({
     received: true,
     eventId: event.id ?? null,
     eventType: event.type ?? "unknown",
+    entitlementUpserted,
   });
 }

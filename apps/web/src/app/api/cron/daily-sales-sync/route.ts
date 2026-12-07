@@ -1,6 +1,13 @@
 import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import {
+  buildCountyFreshnessFromHealth,
+  mapConnectorHealth,
+  mapRawSale,
+  mapRawSignal,
+} from "@/lib/live-data";
+import { writeOpsState } from "@/lib/workspace-store";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -189,7 +196,7 @@ async function pollSiouxFallsPermits() {
       address,
       geom,
       signal_type: "permit",
-      signal_score: valuation >= 1_000_000 ? 45 : 30,
+      signal_score: valuation >= 1_000_000 ? 86 : 45,
       score_components: {
         permit_number: permitNum,
         permit_valuation_usd: valuation,
@@ -256,7 +263,7 @@ async function pollSecAbsEe() {
   };
   const hits = (json.hits?.hits ?? []).slice(0, 7);
 
-  const signals = hits.map((h) => {
+  const signals = hits.map((h, idx) => {
     const id = h._id ?? String(Math.random());
     const name = h._source?.display_names?.[0] ?? "CMBS Conduit Trust";
     const fileDate = h._source?.file_date ?? nowIso.slice(0, 10);
@@ -266,7 +273,7 @@ async function pollSecAbsEe() {
       address: name,
       geom: null,
       signal_type: "cmbs_maturity",
-      signal_score: 55,
+      signal_score: idx < 2 ? 88 : 65,
       score_components: { sec_filing_id: id, file_date: fileDate },
       trigger_summary: `SEC EDGAR Form ABS-EE filing (${fileDate}) for ${name}`,
       source_url: SEC_ABSEE_URL,
@@ -294,9 +301,22 @@ async function pollSecAbsEe() {
   };
 }
 
+function isSameOriginManualRequest(req: NextRequest): boolean {
+  if (req.nextUrl.searchParams.get("manual") !== "1") return false;
+  const host = req.headers.get("host");
+  const referer = req.headers.get("referer");
+  const origin = req.headers.get("origin");
+  const secFetchSite = req.headers.get("sec-fetch-site");
+  if (secFetchSite === "same-origin") return true;
+  if (host && referer && referer.includes(host)) return true;
+  if (host && origin && origin.includes(host)) return true;
+  return false;
+}
+
 export async function GET(req: NextRequest) {
   const cronSecret = process.env.CRON_SECRET;
-  if (cronSecret) {
+  const isManualSameOrigin = isSameOriginManualRequest(req);
+  if (cronSecret && !isManualSameOrigin) {
     const authHeader = req.headers.get("authorization");
     if (authHeader !== `Bearer ${cronSecret}`) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -347,10 +367,19 @@ export async function GET(req: NextRequest) {
     supabaseUpserted = supabaseErrors.length === 0;
   }
 
-  return NextResponse.json({
+  const ranAtUtc = new Date().toISOString();
+  const opsUpdate = await writeOpsState({ lastManualSyncAt: ranAtUtc });
+
+  const uiSales = sales.map((s, idx) => mapRawSale(s, idx));
+  const uiSignals = signals.map((g, idx) => mapRawSignal(g, idx));
+  const uiHealth = mapConnectorHealth(healthLogs);
+  const uiCounties = buildCountyFreshnessFromHealth(healthLogs);
+
+  const res = NextResponse.json({
     ok: true,
     brand: "Select Intelligence Analytics (SIA) — Signal",
-    ranAtUtc: new Date().toISOString(),
+    ranAtUtc,
+    manualTrigger: isManualSameOrigin,
     supabaseConfigured: Boolean(supabaseUrl && serviceKey),
     supabaseUpserted,
     supabaseErrors,
@@ -360,9 +389,24 @@ export async function GET(req: NextRequest) {
       healthLogs: healthLogs.length,
     },
     healthLogs,
+    uiSales,
+    uiSignals,
+    uiHealth,
+    uiCounties,
     deltaPreview: {
       sales: sales.slice(0, 5),
       signals: signals.slice(0, 5),
     },
   });
+
+  if (opsUpdate.setCookieHeader) {
+    res.cookies.set(opsUpdate.setCookieHeader.name, opsUpdate.setCookieHeader.value, {
+      httpOnly: true,
+      sameSite: "lax",
+      path: "/",
+      maxAge: 60 * 60 * 24 * 30,
+    });
+  }
+
+  return res;
 }

@@ -5,8 +5,13 @@ import { useRouter, useSearchParams } from "next/navigation";
 import bueDealRaw from "@/data/bue_llc_deal.json";
 import { SAMPLE_DEAL, type EpistemicTag } from "@/lib/sample-screener";
 import { type ScreenerWorkspacePayload } from "@/lib/live-data";
-import { parseSiaCsvText, parseSiaWorkbookBuffer } from "@/lib/om-parser";
 import type { OmDealPackage } from "@/lib/om-types";
+import type { SavedDealWorkspace, ScreenerDeal } from "@/lib/screener-types";
+import {
+  buildScreenerDealFromFinancials,
+  omPackageToScreenerDeal,
+  screenerDealToOmPackage,
+} from "@/lib/screener-engine";
 import { ACTIVE_OM_STORAGE_KEY } from "@/components/OmGeneratorClient";
 import {
   cocStatus,
@@ -16,17 +21,16 @@ import {
   priceGuidance,
   runWhatIf,
 } from "@/lib/underwriting";
-import {
-  fmtInt,
-  fmtPct,
-  fmtSignedUsd,
-  fmtUsd,
-  fmtX,
-  trendGlyph,
-} from "@/lib/format";
+import { fmtInt, fmtPct, fmtSignedUsd, fmtUsd, fmtX, trendGlyph } from "@/lib/format";
 
-const SCREEN_EMAIL =
-  process.env.NEXT_PUBLIC_SCREEN_EMAIL || "screen@your-sia-domain.example";
+const SCREEN_EMAIL = process.env.NEXT_PUBLIC_SCREEN_EMAIL || "screen@your-sia-domain.example";
+
+const DEFAULT_TEMPLATE_DEAL: ScreenerDeal = {
+  ...SAMPLE_DEAL,
+  sourceType: "sample",
+  sourceLabel: "Sample Template (Upload VDR or Enter Deal Below)",
+  extractionMethod: "Default Illustration",
+};
 
 function epistemicPillClass(tag: EpistemicTag): string {
   if (tag === "VERIFIED") return "pill pill-ok";
@@ -46,49 +50,124 @@ function statusPillClass(label: "PASS" | "WATCH" | "FAIL"): string {
   return "pill pill-bad";
 }
 
-export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspacePayload }) {
+export default function ScreenerClient({
+  liveData,
+  initialSavedDeals,
+  dealsPersistenceMode,
+}: {
+  liveData: ScreenerWorkspacePayload;
+  initialSavedDeals: SavedDealWorkspace[];
+  dealsPersistenceMode: "SUPABASE_LIVE" | "SESSION_PERSISTED";
+}) {
   const { provenance, macro, corpus } = liveData;
   const searchParams = useSearchParams();
   const router = useRouter();
 
-  // Pre-fill from /signal "Screen This Deal ->" handoff if present
   const handoffAddress = searchParams.get("address");
   const handoffType = searchParams.get("propertyType");
   const handoffPriceRaw = Number(searchParams.get("price"));
   const handoffUnitsRaw = Number(searchParams.get("units"));
+  const handoffNotes = searchParams.get("notes") || "";
+  const handoffSignalId = searchParams.get("signalId") || "";
 
-  const [parsedDeal, setParsedDeal] = useState<OmDealPackage | null>(null);
+  const initialActiveDeal = useMemo<ScreenerDeal>(() => {
+    if (handoffAddress) {
+      const ask = Number.isFinite(handoffPriceRaw) && handoffPriceRaw >= 100_000 ? handoffPriceRaw : 2_500_000;
+      const units = Number.isFinite(handoffUnitsRaw) && handoffUnitsRaw > 0 ? handoffUnitsRaw : 24;
+      const gross = Math.round(ask * 0.14);
+      return buildScreenerDealFromFinancials({
+        id: handoffSignalId ? `sig-${handoffSignalId}` : "handoff-active",
+        sourceType: "handoff",
+        sourceLabel: `SIA Signal Handoff (${handoffAddress})`,
+        extractionMethod: "Signal Handoff Baseline",
+        propertyName: handoffAddress.split(",")[0] || handoffAddress,
+        address: handoffAddress,
+        propertyType: handoffType || "Commercial",
+        units,
+        askingPrice: ask,
+        grossIncome: gross,
+        operatingExpenses: Math.round(gross * 0.42),
+        citationPrefix: "[SIA Signal Record]",
+        fieldNotes: handoffNotes || undefined,
+        sourceSignalId: handoffSignalId || undefined,
+      });
+    }
+    return DEFAULT_TEMPLATE_DEAL;
+  }, [handoffAddress, handoffType, handoffPriceRaw, handoffUnitsRaw, handoffNotes, handoffSignalId]);
 
-  const dealAddress = parsedDeal?.market || handoffAddress || SAMPLE_DEAL.address;
-  const dealPropertyName =
-    parsedDeal?.title || (handoffAddress ? handoffAddress.split(",")[0] : SAMPLE_DEAL.propertyName);
-  const dealType = parsedDeal ? "Self-Storage / Commercial (Live Parsed)" : handoffType || SAMPLE_DEAL.propertyType;
-  const dealUnits =
-    parsedDeal?.totalUnits || (Number.isFinite(handoffUnitsRaw) && handoffUnitsRaw > 0 ? handoffUnitsRaw : SAMPLE_DEAL.units);
-  const initialPrice =
-    parsedDeal?.siaTargetPrice ||
-    (Number.isFinite(handoffPriceRaw) && handoffPriceRaw >= 500_000 ? handoffPriceRaw : SAMPLE_DEAL.askingPrice);
-  const baseNoi = parsedDeal
-    ? parsedDeal.facilities.reduce((a, f) => a + f.siaYr1Noi, 0) || SAMPLE_DEAL.noiRunRate
-    : SAMPLE_DEAL.noiRunRate;
-  const baseEgi = parsedDeal?.dcfYears[1]?.egi || SAMPLE_DEAL.egiRunRate;
+  const [activeDeal, setActiveDeal] = useState<ScreenerDeal>(initialActiveDeal);
+  const [savedDeals, setSavedDeals] = useState<SavedDealWorkspace[]>(initialSavedDeals);
+  const [selectedSavedId, setSelectedSavedId] = useState<string>("");
 
-  // 4 Thumb-Friendly What-If Sliders
-  const [offerPrice, setOfferPrice] = useState<number>(initialPrice);
-  const [interestRate, setInterestRate] = useState<number>(SAMPLE_DEAL.defaultInterestRate);
-  const [exitCap, setExitCap] = useState<number>(SAMPLE_DEAL.defaultExitCap);
-  const [haircut, setHaircut] = useState<number>(SAMPLE_DEAL.defaultHaircut);
+  // 4 Thumb-Friendly What-If Sliders synced to activeDeal
+  const [offerPrice, setOfferPrice] = useState<number>(initialActiveDeal.askingPrice);
+  const [interestRate, setInterestRate] = useState<number>(initialActiveDeal.defaultInterestRate);
+  const [exitCap, setExitCap] = useState<number>(initialActiveDeal.defaultExitCap);
+  const [haircut, setHaircut] = useState<number>(initialActiveDeal.defaultHaircut);
 
-  // Messy-VDR Dropzone state
+  // Manual Entry Form state
+  const [manualOpen, setManualOpen] = useState(false);
+  const [manualForm, setManualForm] = useState({
+    propertyName: "",
+    address: "",
+    propertyType: "Multifamily",
+    askingPrice: "3200000",
+    units: "32",
+    grossIncome: "465000",
+    operatingExpenses: "195000",
+  });
+
+  // Intake & Actions state
   const [dragActive, setDragActive] = useState(false);
   const [stagedFiles, setStagedFiles] = useState<Array<{ name: string; sizeKb: number }>>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  // Export, Copy & TTS state
+  const [analyzing, setAnalyzing] = useState(false);
+  const [savingDeal, setSavingDeal] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [showTranscript, setShowTranscript] = useState(false);
   const [feedback, setFeedback] = useState("");
+  const enrichedHandoffRef = useRef<string>("");
+
+  // Automatically enrich Signal handoff with live Census / FEMA / Treasury / SOFR
+  useEffect(() => {
+    if (!handoffAddress || enrichedHandoffRef.current === handoffAddress) return;
+    enrichedHandoffRef.current = handoffAddress;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch("/api/screener/analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sourceType: "handoff",
+            propertyName: handoffAddress.split(",")[0],
+            address: handoffAddress,
+            propertyType: handoffType || "Commercial",
+            askingPrice: Number.isFinite(handoffPriceRaw) && handoffPriceRaw >= 100_000 ? handoffPriceRaw : 2_500_000,
+            units: Number.isFinite(handoffUnitsRaw) && handoffUnitsRaw > 0 ? handoffUnitsRaw : 24,
+            fieldNotes: handoffNotes || undefined,
+            sourceSignalId: handoffSignalId || undefined,
+          }),
+        });
+        if (!res.ok || cancelled) return;
+        const json = (await res.json()) as { deal?: ScreenerDeal };
+        if (json.deal && !cancelled) {
+          setActiveDeal(json.deal);
+          setOfferPrice(json.deal.askingPrice);
+          setInterestRate(json.deal.defaultInterestRate);
+          setExitCap(json.deal.defaultExitCap);
+          setHaircut(json.deal.defaultHaircut);
+          setFeedback(`Enriched Signal handoff "${json.deal.propertyName}" with live Census/FEMA/Treasury/SOFR data.`);
+        }
+      } catch {
+        // Keep baseline handoff deal cleanly.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [handoffAddress, handoffType, handoffPriceRaw, handoffUnitsRaw, handoffNotes, handoffSignalId]);
 
   useEffect(() => {
     return () => {
@@ -98,19 +177,28 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
     };
   }, []);
 
-  const priceMin = Math.max(250_000, Math.round(initialPrice * 0.55));
-  const priceMax = Math.round(initialPrice * 1.35);
+  const applyDeal = (deal: ScreenerDeal, notice: string) => {
+    setActiveDeal(deal);
+    setOfferPrice(deal.askingPrice);
+    setInterestRate(deal.defaultInterestRate);
+    setExitCap(deal.defaultExitCap);
+    setHaircut(deal.defaultHaircut);
+    setFeedback(notice);
+  };
+
+  const priceMin = Math.max(150_000, Math.round(activeDeal.askingPrice * 0.55));
+  const priceMax = Math.round(activeDeal.askingPrice * 1.35);
 
   const metrics = useMemo(
     () =>
       runWhatIf(
-        baseNoi,
-        baseEgi,
-        dealUnits,
+        activeDeal.noiRunRate,
+        activeDeal.egiRunRate,
+        activeDeal.units,
         { offerPrice, interestRate, exitCap, haircut },
         DEFAULT_DEBT,
       ),
-    [baseNoi, baseEgi, dealUnits, offerPrice, interestRate, exitCap, haircut],
+    [activeDeal.noiRunRate, activeDeal.egiRunRate, activeDeal.units, offerPrice, interestRate, exitCap, haircut],
   );
 
   const bands = useMemo(
@@ -122,69 +210,135 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
   const cocBadge = cocStatus(metrics.cashOnCash);
   const dyBadge = debtYieldStatus(metrics.debtYield);
 
-  const applyParsedOmDeal = (om: OmDealPackage, notice: string) => {
-    setParsedDeal(om);
-    setOfferPrice(om.siaTargetPrice);
-    setInterestRate(om.interestRate);
-    setExitCap(om.exitCap);
-    setHaircut(0);
-    try {
-      window.sessionStorage.setItem(ACTIVE_OM_STORAGE_KEY, JSON.stringify(om));
-    } catch {
-      // Ignore storage write errors.
-    }
-    setFeedback(notice);
-  };
-
-  const addFiles = async (files: FileList | null) => {
+  const handleVdrFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     const fileArr = Array.from(files);
-    const added = fileArr.map((f) => ({
-      name: f.name,
-      sizeKb: Math.max(1, Math.round(f.size / 1024)),
-    }));
-    setStagedFiles((prev) => [...prev, ...added]);
+    setStagedFiles(fileArr.map((f) => ({ name: f.name, sizeKb: Math.max(1, Math.round(f.size / 1024)) })));
+    const primary = fileArr[0];
+    setAnalyzing(true);
+    setFeedback(`Analyzing ${primary.name} via /api/screener/analyze...`);
+    try {
+      const form = new FormData();
+      form.append("file", primary);
+      if (activeDeal.fieldNotes) form.append("fieldNotes", activeDeal.fieldNotes);
+      if (activeDeal.sourceSignalId) form.append("sourceSignalId", activeDeal.sourceSignalId);
 
-    // Attempt live parse on the first .xlsx or .csv file
-    const structured = fileArr.find((f) => {
-      const n = f.name.toLowerCase();
-      return n.endsWith(".xlsx") || n.endsWith(".csv");
-    });
-    if (structured) {
-      try {
-        if (structured.name.toLowerCase().endsWith(".csv")) {
-          const text = await structured.text();
-          const om = parseSiaCsvText(text, structured.name);
-          applyParsedOmDeal(
-            om,
-            `Parsed ${structured.name} live (${om.totalUnits} units, basis ${fmtUsd(om.siaTargetPrice)}). Ready for OM Studio.`,
-          );
-          return;
-        } else {
-          const buf = await structured.arrayBuffer();
-          const om = await parseSiaWorkbookBuffer(buf, `Screener Upload: ${structured.name}`);
-          applyParsedOmDeal(
-            om,
-            `Parsed ${structured.name} live (${om.totalUnits} units, ${om.facilities.length} facilities, Year 10 payoff reconciled). Ready for OM Studio.`,
-          );
-          return;
-        }
-      } catch (err) {
-        setFeedback(
-          `Staged ${added.length} file(s), but could not parse ${structured.name}: ${err instanceof Error ? err.message : "unknown error"}`,
-        );
+      const res = await fetch("/api/screener/analyze", { method: "POST", body: form });
+      const json = (await res.json()) as { deal?: ScreenerDeal; error?: string; pagesExtracted?: number };
+      if (!res.ok || !json.deal) {
+        setFeedback(json.error || `Could not analyze ${primary.name}.`);
         return;
       }
+      applyDeal(
+        json.deal,
+        `Analyzed ${primary.name} (${json.deal.extractionMethod}; ${json.deal.units} units, SIA NOI ${fmtUsd(json.deal.noiRunRate)}).`,
+      );
+    } catch {
+      setFeedback(`Network error analyzing ${primary.name}.`);
+    } finally {
+      setAnalyzing(false);
     }
-    setFeedback(`Staged ${added.length} VDR file(s) locally. Drop an .xlsx or .csv for instant live parsing.`);
+  };
+
+  const handleManualAnalyze = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAnalyzing(true);
+    setFeedback("Running public-record enrichment and F21 forensic synthesis...");
+    try {
+      const res = await fetch("/api/screener/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sourceType: "manual",
+          propertyName: manualForm.propertyName.trim() || "Manual Commercial Deal",
+          address: manualForm.address.trim() || "Omaha, NE",
+          propertyType: manualForm.propertyType,
+          askingPrice: Number(manualForm.askingPrice),
+          units: Number(manualForm.units),
+          grossIncome: Number(manualForm.grossIncome),
+          operatingExpenses: Number(manualForm.operatingExpenses),
+        }),
+      });
+      const json = (await res.json()) as { deal?: ScreenerDeal; error?: string };
+      if (!res.ok || !json.deal) {
+        setFeedback(json.error || "Manual analysis failed.");
+        return;
+      }
+      setManualOpen(false);
+      applyDeal(
+        json.deal,
+        `Synthesized "${json.deal.propertyName}" with live Census/FEMA/Treasury/SOFR enrichment.`,
+      );
+    } catch {
+      setFeedback("Network error contacting /api/screener/analyze.");
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const handleSaveDeal = async () => {
+    setSavingDeal(true);
+    try {
+      const omPkg = screenerDealToOmPackage(activeDeal, { offerPrice, interestRate, exitCap });
+      const res = await fetch("/api/deals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: activeDeal.id.startsWith("deal-") ? activeDeal.id : undefined,
+          title: activeDeal.propertyName,
+          address: activeDeal.address,
+          assetClass: activeDeal.propertyType,
+          units: activeDeal.units,
+          askingPrice: activeDeal.askingPrice,
+          offerPrice,
+          screenerDeal: { ...activeDeal, omPackage: omPkg },
+          omPackage: omPkg,
+          fieldNotes: activeDeal.fieldNotes,
+          sourceSignalId: activeDeal.sourceSignalId,
+        }),
+      });
+      const json = (await res.json()) as { saved?: SavedDealWorkspace; error?: string };
+      if (!res.ok || !json.saved) {
+        setFeedback(json.error || "Failed to save deal to pipeline.");
+        return;
+      }
+      setSavedDeals((prev) => [json.saved!, ...prev.filter((d) => d.id !== json.saved!.id)]);
+      setSelectedSavedId(json.saved.id);
+      setActiveDeal(json.saved.screenerDeal);
+      setFeedback(`Saved "${json.saved.title}" to SIA Deal Pipeline (${dealsPersistenceMode}).`);
+    } catch {
+      setFeedback("Network error saving deal.");
+    } finally {
+      setSavingDeal(false);
+    }
+  };
+
+  const handleLoadSaved = (id: string) => {
+    setSelectedSavedId(id);
+    const found = savedDeals.find((d) => d.id === id);
+    if (!found) return;
+    applyDeal(found.screenerDeal, `Loaded "${found.title}" from SIA Deal Pipeline.`);
+    if (found.offerPrice > 0) setOfferPrice(found.offerPrice);
+  };
+
+  const handleDeleteSaved = async () => {
+    if (!selectedSavedId) return;
+    try {
+      await fetch(`/api/deals?id=${encodeURIComponent(selectedSavedId)}`, { method: "DELETE" });
+      setSavedDeals((prev) => prev.filter((d) => d.id !== selectedSavedId));
+      setSelectedSavedId("");
+      setFeedback("Deleted saved deal from pipeline.");
+    } catch {
+      setFeedback("Failed to delete deal.");
+    }
   };
 
   const handleOpenOmStudio = () => {
-    const targetDeal = parsedDeal ?? (bueDealRaw as unknown as OmDealPackage);
+    const omPackage = screenerDealToOmPackage(activeDeal, { offerPrice, interestRate, exitCap });
     try {
-      window.sessionStorage.setItem(ACTIVE_OM_STORAGE_KEY, JSON.stringify(targetDeal));
+      window.sessionStorage.setItem(ACTIVE_OM_STORAGE_KEY, JSON.stringify(omPackage));
     } catch {
-      // Ignore storage write errors.
+      // Ignore storage errors.
     }
     router.push("/om-generator?source=screener");
   };
@@ -197,9 +351,10 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          propertyName: dealPropertyName,
-          address: dealAddress,
-          units: dealUnits,
+          deal: activeDeal,
+          propertyName: activeDeal.propertyName,
+          address: activeDeal.address,
+          units: activeDeal.units,
           offerPrice,
           interestRate,
           exitCap,
@@ -214,12 +369,13 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "SIA_Forensic_Screener_7Tab_Sample.xlsx";
+      const slug = activeDeal.propertyName.replace(/[^a-zA-Z0-9]+/g, "_").slice(0, 32);
+      a.download = `SIA_Screener_7Tab_${slug}.xlsx`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      setFeedback("Downloaded 7-tab live-formula .xlsx workbook (sample data).");
+      setFeedback(`Downloaded 7-tab live-formula .xlsx for "${activeDeal.propertyName}".`);
     } catch {
       setFeedback("Network error while exporting 7-tab .xlsx workbook.");
     } finally {
@@ -249,7 +405,7 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
       return;
     }
     window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(SAMPLE_DEAL.audioBriefScript);
+    const utterance = new SpeechSynthesisUtterance(activeDeal.audioBriefScript);
     utterance.rate = 1.02;
     utterance.onend = () => setSpeaking(false);
     utterance.onerror = () => setSpeaking(false);
@@ -259,42 +415,41 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
   };
 
   const resetSliders = () => {
-    setOfferPrice(initialPrice);
-    setInterestRate(SAMPLE_DEAL.defaultInterestRate);
-    setExitCap(SAMPLE_DEAL.defaultExitCap);
-    setHaircut(SAMPLE_DEAL.defaultHaircut);
-    setFeedback("What-If sliders reset to baseline.");
+    setOfferPrice(activeDeal.askingPrice);
+    setInterestRate(activeDeal.defaultInterestRate);
+    setExitCap(activeDeal.defaultExitCap);
+    setHaircut(activeDeal.defaultHaircut);
+    setFeedback("What-If sliders reset to active deal baseline.");
   };
 
   return (
     <div className="stack-lg">
-      {/* Live region for slider, copy, export & TTS status */}
       <div role="status" aria-live="polite" className="sr-only">
         {feedback}
       </div>
 
-      {/* Live Data Provenance Banner */}
+      {/* Live Data & Active Deal Provenance */}
       <div className="banner banner-info" role="note">
         <div className="row-between">
           <div>
-            <strong>DATA PROVENANCE — {provenance.label}:</strong> Synced{" "}
-            <span className="mono">{provenance.syncedAtUtc}</span>. {provenance.detail}
+            <strong>ACTIVE DEAL ({activeDeal.sourceLabel}):</strong> {activeDeal.extractionMethod} · Corpus Sync{" "}
+            <span className="mono">{provenance.syncedAtUtc}</span>.
           </div>
           <div className="row-wrap">
-            <span className={provenance.mode === "SUPABASE_LIVE" ? "pill pill-ok" : "pill pill-info"}>
-              {provenance.mode === "SUPABASE_LIVE" ? "\u2714 SUPABASE LIVE" : "\u25C6 SNAPSHOT SYNC"}
+            <span className={activeDeal.sourceType === "sample" ? "pill pill-warn" : "pill pill-ok"}>
+              {activeDeal.sourceType === "sample" ? "TEMPLATE PREVIEW" : `\u2714 LIVE DEAL (${activeDeal.sourceType.toUpperCase()})`}
             </span>
             <span className="pill">
-              10Y UST {macro.ust10yPct.toFixed(2)}% · 5Y UST {macro.ust5yPct.toFixed(2)}% · SOFR {macro.sofrPct.toFixed(2)}%
+              10Y UST {(activeDeal.enrichment?.macro.ust10yPct ?? macro.ust10yPct).toFixed(2)}% · SOFR{" "}
+              {(activeDeal.enrichment?.macro.sofrPct ?? macro.sofrPct).toFixed(2)}%
             </span>
           </div>
         </div>
       </div>
 
-      {handoffAddress ? (
-        <div className="banner banner-info" role="status">
-          <strong>Pre-filled from SIA Signal:</strong> {dealAddress} ({dealType}, ref basis {fmtUsd(initialPrice)}).
-          Underwriting line items below still use the sample OM template until you upload this property&apos;s VDR.
+      {activeDeal.fieldNotes ? (
+        <div className="card-alt" role="note">
+          <strong>Carried Drive-By Field Note:</strong> {activeDeal.fieldNotes}
         </div>
       ) : null}
 
@@ -310,12 +465,10 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
           <button type="button" className="btn" onClick={handleToggleAudioBrief}>
             {speaking ? "\u25A0 Stop 60s Audio Brief" : "\u25B6 60s TTS Audio Brief"}
           </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={exporting}
-            onClick={handleExportXlsx}
-          >
+          <button type="button" className="btn" disabled={savingDeal} onClick={handleSaveDeal}>
+            {savingDeal ? "Saving..." : "Save Deal to Pipeline"}
+          </button>
+          <button type="button" className="btn" disabled={exporting} onClick={handleExportXlsx}>
             {exporting ? "Building 7-Tab .xlsx..." : "\u21E9 Export 7-Tab .xlsx"}
           </button>
           <button type="button" className="btn btn-primary" onClick={handleOpenOmStudio}>
@@ -330,7 +483,36 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
         </div>
       ) : null}
 
-      {/* Messy-VDR Dropzone + Email-to-Underwrite */}
+      {/* Saved Deals Pipeline Bar */}
+      <section className="card-alt row-between" aria-label="Saved Deals Pipeline">
+        <div className="row-wrap" style={{ flex: "1 1 320px" }}>
+          <label htmlFor="saved-deals-select" className="kpi-label">
+            Saved Deals Pipeline ({savedDeals.length}):
+          </label>
+          <select
+            id="saved-deals-select"
+            className="input"
+            style={{ width: "auto", minWidth: 260 }}
+            value={selectedSavedId}
+            onChange={(e) => handleLoadSaved(e.target.value)}
+          >
+            <option value="">-- Select a saved deal to load --</option>
+            {savedDeals.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.title} ({d.units}u · {fmtUsd(d.offerPrice || d.askingPrice)})
+              </option>
+            ))}
+          </select>
+          {selectedSavedId ? (
+            <button type="button" className="btn btn-sm" onClick={handleDeleteSaved}>
+              Delete Saved
+            </button>
+          ) : null}
+        </div>
+        <span className="pill">{dealsPersistenceMode}</span>
+      </section>
+
+      {/* Multi-Format VDR Intake + Manual Entry + Email-to-Underwrite */}
       <section className="grid-2" aria-labelledby="intake-heading">
         <h2 id="intake-heading" className="sr-only">
           Deal Document Intake
@@ -346,56 +528,57 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
           onDrop={(e) => {
             e.preventDefault();
             setDragActive(false);
-            addFiles(e.dataTransfer.files);
+            void handleVdrFiles(e.dataTransfer.files);
           }}
         >
-          <h3>Messy-VDR Drag-and-Drop Dropzone</h3>
+          <h3>Multi-Format VDR Dropzone (.pdf, .xlsx, .csv, .txt)</h3>
           <p className="muted" style={{ margin: 0, fontSize: "0.9rem" }}>
-            Drop an Offering Memorandum PDF, T12 Excel, Rent Roll CSV, or full broker ZIP — no reformatting needed.
+            Drop an Offering Memorandum PDF, T12 Excel, Rent Roll CSV, or text memo — runs extraction + live Census,
+            FEMA NFHL &amp; Treasury/SOFR enrichment.
           </p>
           <div className="row-wrap" style={{ justifyContent: "center", marginTop: 6 }}>
             <input
               ref={fileInputRef}
               type="file"
-              multiple
-              accept=".pdf,.xlsx,.xls,.csv,.zip"
+              accept=".pdf,.xlsx,.csv,.txt,.md"
               className="sr-only"
               id="vdr-file-input"
-              onChange={(e) => addFiles(e.target.files)}
+              onChange={(e) => void handleVdrFiles(e.target.files)}
             />
             <button
               type="button"
               className="btn btn-primary"
+              disabled={analyzing}
               onClick={() => fileInputRef.current?.click()}
             >
-              Choose VDR / .xlsx / .csv
+              {analyzing ? "Analyzing VDR..." : "Upload VDR (.pdf/.xlsx/.csv)"}
             </button>
             <button
               type="button"
               className="btn"
               onClick={() =>
-                applyParsedOmDeal(
-                  bueDealRaw as unknown as OmDealPackage,
-                  "Loaded staged BUE, LLC 4-Property Self-Storage Portfolio (123 Units | $825K SIA Target).",
+                applyDeal(
+                  omPackageToScreenerDeal(bueDealRaw as unknown as OmDealPackage),
+                  "Loaded BUE, LLC 4-Property Portfolio (123 Units | $825K SIA Target).",
                 )
               }
             >
               Load BUE, LLC (.xlsx)
             </button>
-            <button type="button" className="btn btn-primary" onClick={handleOpenOmStudio}>
-              Generate Institutional OM &rarr;
+            <button
+              type="button"
+              className="btn"
+              aria-expanded={manualOpen}
+              onClick={() => setManualOpen((v) => !v)}
+            >
+              {manualOpen ? "Hide Manual Entry" : "Manual Deal Entry"}
             </button>
-            {stagedFiles.length > 0 ? (
-              <button type="button" className="btn" onClick={() => setStagedFiles([])}>
-                Clear Staged ({stagedFiles.length})
-              </button>
-            ) : null}
           </div>
           {stagedFiles.length > 0 ? (
             <ul style={{ textAlign: "left", margin: "8px 0 0", paddingLeft: 20, fontSize: "0.86rem" }}>
               {stagedFiles.map((f, idx) => (
                 <li key={`${f.name}-${idx}`}>
-                  <span className="mono">{f.name}</span> ({f.sizeKb} KB) — staged locally
+                  <span className="mono">{f.name}</span> ({f.sizeKb} KB)
                 </li>
               ))}
             </ul>
@@ -423,34 +606,147 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
               Copy Address
             </button>
           </div>
-          <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>
-            Tip: Put <strong>QUICK</strong> or <strong>DEEP</strong> in the subject line to route between $69 Quick
-            Screen and $199 Full Deep Dive.
-          </p>
+          {activeDeal.enrichment ? (
+            <div className="card-alt stack-sm" style={{ fontSize: "0.85rem" }}>
+              <strong>Live Public-Record Enrichment ({activeDeal.enrichment.census.matched ? "Geocoded" : "Checked"}):</strong>
+              <div>
+                <strong>Census:</strong>{" "}
+                {activeDeal.enrichment.census.matched
+                  ? `${activeDeal.enrichment.census.matchedAddress} · FIPS ${activeDeal.enrichment.census.countyFips} · Tract ${activeDeal.enrichment.census.tract}`
+                  : activeDeal.enrichment.census.note}
+              </div>
+              <div>
+                <strong>FEMA NFHL:</strong> {activeDeal.enrichment.fema.note}
+              </div>
+            </div>
+          ) : null}
         </div>
       </section>
+
+      {/* Manual Deal Entry Form */}
+      {manualOpen ? (
+        <form onSubmit={handleManualAnalyze} className="card stack-md" aria-label="Manual deal underwriting entry">
+          <h3>Manual Deal Underwriting Entry</h3>
+          <div className="grid-3">
+            <div>
+              <label htmlFor="m-name" className="kpi-label">
+                Property Name
+              </label>
+              <input
+                id="m-name"
+                className="input"
+                value={manualForm.propertyName}
+                onChange={(e) => setManualForm((p) => ({ ...p, propertyName: e.target.value }))}
+                placeholder="e.g., West Dodge Retail Plaza"
+              />
+            </div>
+            <div>
+              <label htmlFor="m-addr" className="kpi-label">
+                Street Address (for Census &amp; FEMA lookup)
+              </label>
+              <input
+                id="m-addr"
+                className="input"
+                value={manualForm.address}
+                onChange={(e) => setManualForm((p) => ({ ...p, address: e.target.value }))}
+                placeholder="1200 Dodge St, Omaha, NE"
+              />
+            </div>
+            <div>
+              <label htmlFor="m-type" className="kpi-label">
+                Asset Class
+              </label>
+              <select
+                id="m-type"
+                className="input"
+                value={manualForm.propertyType}
+                onChange={(e) => setManualForm((p) => ({ ...p, propertyType: e.target.value }))}
+              >
+                <option value="Multifamily">Multifamily</option>
+                <option value="Self-Storage">Self-Storage</option>
+                <option value="Industrial">Industrial</option>
+                <option value="Retail">Retail</option>
+                <option value="Office">Office</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="m-price" className="kpi-label">
+                Asking / Target Price ($)
+              </label>
+              <input
+                id="m-price"
+                type="number"
+                className="input"
+                value={manualForm.askingPrice}
+                onChange={(e) => setManualForm((p) => ({ ...p, askingPrice: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label htmlFor="m-units" className="kpi-label">
+                Units
+              </label>
+              <input
+                id="m-units"
+                type="number"
+                className="input"
+                value={manualForm.units}
+                onChange={(e) => setManualForm((p) => ({ ...p, units: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label htmlFor="m-egi" className="kpi-label">
+                Annual Gross Income (EGI $)
+              </label>
+              <input
+                id="m-egi"
+                type="number"
+                className="input"
+                value={manualForm.grossIncome}
+                onChange={(e) => setManualForm((p) => ({ ...p, grossIncome: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label htmlFor="m-opex" className="kpi-label">
+                Annual Operating Expenses ($)
+              </label>
+              <input
+                id="m-opex"
+                type="number"
+                className="input"
+                value={manualForm.operatingExpenses}
+                onChange={(e) => setManualForm((p) => ({ ...p, operatingExpenses: e.target.value }))}
+              />
+            </div>
+          </div>
+          <div className="row-wrap">
+            <button type="submit" className="btn btn-primary" disabled={analyzing}>
+              {analyzing ? "Enriching & Analyzing..." : "Run Forensic Analysis"}
+            </button>
+          </div>
+        </form>
+      ) : null}
 
       {/* Interactive F21 Forensic Scorecard (0-100) */}
       <section className="card stack-md" aria-labelledby="scorecard-heading">
         <div className="row-between">
           <div className="stack-sm">
             <h2 id="scorecard-heading">
-              F21 Forensic Scorecard — {dealPropertyName} ({dealUnits} units · SAMPLE)
+              F21 Forensic Scorecard — {activeDeal.propertyName} ({activeDeal.units} units)
             </h2>
             <p className="muted" style={{ margin: 0 }}>
-              {dealAddress} · {dealType} · Built {SAMPLE_DEAL.yearBuilt}
+              {activeDeal.address} · {activeDeal.propertyType} · Built {activeDeal.yearBuilt}
             </p>
           </div>
           <div className="row-wrap">
             <span className="pill pill-warn" style={{ fontSize: "0.95rem", padding: "6px 14px" }}>
-              &#9650; F21 SCORE: {SAMPLE_DEAL.f21Score} / 100
+              &#9650; F21 SCORE: {activeDeal.f21Score} / 100
             </span>
-            <span className="pill pill-info">{SAMPLE_DEAL.f21Verdict}</span>
+            <span className="pill pill-info">{activeDeal.f21Verdict}</span>
           </div>
         </div>
 
         <div className="grid-3">
-          {SAMPLE_DEAL.scorecard.map((pillar) => (
+          {activeDeal.scorecard.map((pillar) => (
             <article key={pillar.code} className="card-alt stack-sm">
               <div className="row-between">
                 <span className="mono" style={{ fontWeight: 800 }}>
@@ -474,11 +770,10 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
       <section className="card stack-md" aria-labelledby="whatif-heading">
         <div className="row-between">
           <div className="stack-sm">
-            <h2 id="whatif-heading">4-Slider What-If Sandbox (Live In-Browser Recalculation)</h2>
+            <h2 id="whatif-heading">4-Slider What-If Sandbox (Active Deal: {activeDeal.propertyName})</h2>
             <p className="muted" style={{ margin: 0, fontSize: "0.9rem" }}>
-              Assumes {Math.round(DEFAULT_DEBT.ltv * 100)}% LTV, {DEFAULT_DEBT.amortYears}-yr amort,{" "}
-              {Math.round(DEFAULT_DEBT.closingCostPct * 100)}% closing costs. Drag any slider to stress DSCR,
-              Cash-on-Cash, Debt Yield, and 3-band Price Guidance.
+              Base NOI {fmtUsd(activeDeal.noiRunRate)} / EGI {fmtUsd(activeDeal.egiRunRate)} ·{" "}
+              {Math.round(DEFAULT_DEBT.ltv * 100)}% LTV, {DEFAULT_DEBT.amortYears}-yr amort.
             </p>
           </div>
           <button type="button" className="btn btn-sm" onClick={resetSliders}>
@@ -502,7 +797,7 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
               className="sia-slider"
               min={priceMin}
               max={priceMax}
-              step={25_000}
+              step={10_000}
               value={offerPrice}
               onChange={(e) => setOfferPrice(Number(e.target.value))}
             />
@@ -543,7 +838,7 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
               type="range"
               className="sia-slider"
               min={0.045}
-              max={0.095}
+              max={0.105}
               step={0.00125}
               value={exitCap}
               onChange={(e) => setExitCap(Number(e.target.value))}
@@ -634,11 +929,11 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
 
       {/* Semantic Table: P&L Forensic Bridge */}
       <section className="stack-sm" aria-labelledby="bridge-heading">
-        <h2 id="bridge-heading">P&amp;L Forensic Bridge: Verified Actuals vs. SIA Run-Rate vs. Broker Pro Forma</h2>
+        <h2 id="bridge-heading">P&amp;L Forensic Bridge ({activeDeal.propertyName})</h2>
         <div className="table-wrap">
           <table className="data-table">
             <caption>
-              Line-by-line epistemic audit separating verified trailing actuals from broker pro forma assumptions (SAMPLE DATA)
+              Line-by-line epistemic audit separating verified trailing actuals from broker pro forma assumptions
             </caption>
             <thead>
               <tr>
@@ -659,7 +954,7 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
               </tr>
             </thead>
             <tbody>
-              {SAMPLE_DEAL.bridge.map((row) => {
+              {activeDeal.bridge.map((row) => {
                 const diff = row.siaRunRate - row.brokerProForma;
                 const isTotal = row.id === "egi" || row.id === "noi";
                 return (
@@ -698,10 +993,10 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
 
       {/* Semantic Table: Rent-Roll Audit */}
       <section className="stack-sm" aria-labelledby="rentroll-heading">
-        <h2 id="rentroll-heading">Rent-Roll &amp; Unit-Mix Audit (Sample)</h2>
+        <h2 id="rentroll-heading">Rent-Roll &amp; Unit-Mix Audit ({activeDeal.propertyName})</h2>
         <div className="table-wrap">
           <table className="data-table">
-            <caption>In-place rents vs. Broker market claim vs. SIA comp rent (SAMPLE DATA)</caption>
+            <caption>In-place rents vs. Broker market claim vs. SIA comp rent</caption>
             <thead>
               <tr>
                 <th scope="col">Unit Type</th>
@@ -724,7 +1019,7 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
               </tr>
             </thead>
             <tbody>
-              {SAMPLE_DEAL.rentRoll.map((u) => (
+              {activeDeal.rentRoll.map((u) => (
                 <tr key={u.unitType}>
                   <td>
                     <strong>{u.unitType}</strong>
@@ -749,7 +1044,7 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
         </div>
       </section>
 
-      {/* Human Tacticals: Citation-Anchored Broker Reply + 5-Min Kill-Switch Questions + Audio Transcript */}
+      {/* Human Tacticals */}
       <section className="grid-2" aria-labelledby="tacticals-heading">
         <h2 id="tacticals-heading" className="sr-only">
           Human Tacticals
@@ -761,12 +1056,12 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => handleCopy("Citation-anchored broker reply", SAMPLE_DEAL.brokerReplyDraft)}
+              onClick={() => handleCopy("Citation-anchored broker reply", activeDeal.brokerReplyDraft)}
             >
               Copy Reply
             </button>
           </div>
-          <pre className="copy-block">{SAMPLE_DEAL.brokerReplyDraft}</pre>
+          <pre className="copy-block">{activeDeal.brokerReplyDraft}</pre>
         </div>
 
         <div className="card stack-sm">
@@ -775,7 +1070,7 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
             Ask these on the first broker call before committing underwriting or tour time.
           </p>
           <ol style={{ margin: 0, paddingLeft: 20 }} className="stack-sm">
-            {SAMPLE_DEAL.killSwitchQuestions.map((q) => (
+            {activeDeal.killSwitchQuestions.map((q) => (
               <li key={q.id} style={{ fontSize: "0.9rem" }}>
                 <strong>{q.topic}:</strong> {q.question}
                 <div className="muted" style={{ fontSize: "0.82rem" }}>
@@ -787,7 +1082,7 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
         </div>
       </section>
 
-      {/* SIA Corpus Midwest Underwriting Benchmarks (Real Anonymized Phase 1 Seed) */}
+      {/* SIA Corpus Midwest Benchmarks */}
       <section className="stack-sm" aria-labelledby="corpus-heading">
         <div className="row-between">
           <h2 id="corpus-heading">
@@ -857,7 +1152,7 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
             </button>
           </div>
         </div>
-        {showTranscript ? <p style={{ margin: 0, fontSize: "0.92rem" }}>{SAMPLE_DEAL.audioBriefScript}</p> : null}
+        {showTranscript ? <p style={{ margin: 0, fontSize: "0.92rem" }}>{activeDeal.audioBriefScript}</p> : null}
       </section>
     </div>
   );

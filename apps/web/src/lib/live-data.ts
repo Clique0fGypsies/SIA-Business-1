@@ -78,43 +78,43 @@ export type ScreenerWorkspacePayload = {
 };
 
 type RawFeedSale = {
-  county_fips?: string;
-  source_system?: string;
-  source_record_id?: string;
-  dedupe_key?: string;
-  situs_address?: string;
-  city?: string;
-  buyer_name?: string;
-  seller_name?: string;
-  sale_date?: string;
-  recorded_date?: string;
-  sale_price?: number;
-  property_class?: string;
-  asset_class?: string;
+  county_fips?: string | null;
+  source_system?: string | null;
+  source_record_id?: string | null;
+  dedupe_key?: string | null;
+  situs_address?: string | null;
+  city?: string | null;
+  buyer_name?: string | null;
+  seller_name?: string | null;
+  sale_date?: string | null;
+  recorded_date?: string | null;
+  sale_price?: number | null;
+  property_class?: string | null;
+  asset_class?: string | null;
   building_sqft?: number | null;
   geom?: string | null;
   county_recording_lag_days?: number | null;
 };
 
 type RawFeedSignal = {
-  county_fips?: string;
-  address?: string;
+  county_fips?: string | null;
+  address?: string | null;
   geom?: string | null;
-  signal_type?: string;
-  signal_score?: number;
-  trigger_summary?: string;
-  dedupe_key?: string;
-  score_components?: Record<string, unknown>;
+  signal_type?: string | null;
+  signal_score?: number | null;
+  trigger_summary?: string | null;
+  dedupe_key?: string | null;
+  score_components?: Record<string, unknown> | null;
 };
 
 type RawConnectorHealth = {
-  connector_id?: string;
-  county_fips?: string;
-  state?: string;
-  status?: string;
-  rows_fetched?: number;
+  connector_id?: string | null;
+  county_fips?: string | null;
+  state?: string | null;
+  status?: string | null;
+  rows_fetched?: number | null;
   error?: string | null;
-  checked_at?: string;
+  checked_at?: string | null;
 };
 
 const FIPS_TO_COUNTY: Record<string, { id: CountyId; city: string; lat: number; lng: number }> = {
@@ -136,7 +136,7 @@ function parseWktPoint(wkt: string | null | undefined, fallbackLat: number, fall
   return { lat, lng };
 }
 
-function mapPropertyType(assetClass?: string, propClass?: string): PropertyType {
+function mapPropertyType(assetClass?: string | null, propClass?: string | null): PropertyType {
   const s = `${assetClass ?? ""} ${propClass ?? ""}`.toLowerCase();
   if (s.includes("multi") || s.includes("apt") || s.includes("res")) return "Multifamily";
   if (s.includes("ind") || s.includes("ware")) return "Industrial";
@@ -146,7 +146,7 @@ function mapPropertyType(assetClass?: string, propClass?: string): PropertyType 
   return "Retail";
 }
 
-function mapTriggerType(signalType?: string): TriggerType {
+function mapTriggerType(signalType?: string | null): TriggerType {
   const s = (signalType ?? "").toLowerCase();
   if (s.includes("permit")) return "PERMIT";
   if (s.includes("cmbs") || s.includes("maturity")) return "CMBS_MATURITY";
@@ -162,7 +162,7 @@ function formatUtcShort(iso: string | null | undefined): string {
   return d.toISOString().replace("T", " ").slice(0, 16) + " UTC";
 }
 
-function mapRawSale(row: RawFeedSale, idx: number): SampleSale {
+export function mapRawSale(row: RawFeedSale, idx: number): SampleSale {
   const fipsInfo = FIPS_TO_COUNTY[row.county_fips ?? ""] ?? FIPS_TO_COUNTY["31109"];
   const coords = parseWktPoint(row.geom, fipsInfo.lat, fipsInfo.lng);
   return {
@@ -184,7 +184,7 @@ function mapRawSale(row: RawFeedSale, idx: number): SampleSale {
   };
 }
 
-function mapRawSignal(row: RawFeedSignal, idx: number): SampleSignal {
+export function mapRawSignal(row: RawFeedSignal, idx: number): SampleSignal {
   const fipsInfo = FIPS_TO_COUNTY[row.county_fips ?? ""] ?? FIPS_TO_COUNTY["31055"];
   const coords = parseWktPoint(row.geom, fipsInfo.lat, fipsInfo.lng);
   const trigger = mapTriggerType(row.signal_type);
@@ -213,7 +213,7 @@ function mapRawSignal(row: RawFeedSignal, idx: number): SampleSignal {
   };
 }
 
-function buildCountyFreshnessFromHealth(healthRows: RawConnectorHealth[]): CountySync[] {
+export function buildCountyFreshnessFromHealth(healthRows: RawConnectorHealth[]): CountySync[] {
   const byFips = new Map<string, RawConnectorHealth[]>();
   for (const h of healthRows) {
     if (!h.county_fips) continue;
@@ -260,7 +260,7 @@ function buildCountyFreshnessFromHealth(healthRows: RawConnectorHealth[]): Count
   });
 }
 
-function mapConnectorHealth(rows: RawConnectorHealth[]): ConnectorHealth[] {
+export function mapConnectorHealth(rows: RawConnectorHealth[]): ConnectorHealth[] {
   return rows.map((r, idx) => {
     const rawStatus = (r.status ?? "degraded").toLowerCase();
     const status: ConnectorHealth["status"] =

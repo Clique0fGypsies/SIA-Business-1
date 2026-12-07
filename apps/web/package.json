@@ -18,7 +18,8 @@
     "exceljs": "^4.4.0",
     "next": "^16.5.0",
     "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "react-dom": "^19.2.0",
+    "unpdf": "^3.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

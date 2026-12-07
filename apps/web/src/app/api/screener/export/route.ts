@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { buildScreenerWorkbook } from "@/lib/workbook";
-import { SAMPLE_DEAL } from "@/lib/sample-screener";
+import type { ScreenerDeal } from "@/lib/screener-types";
 
 export const runtime = "nodejs";
 
 export async function POST(req: NextRequest) {
   try {
     const body = (await req.json()) as {
+      deal?: ScreenerDeal;
       propertyName?: string;
       address?: string;
       units?: number;
@@ -16,23 +17,29 @@ export async function POST(req: NextRequest) {
       haircut?: number;
     };
 
+    const deal = body.deal;
     const buffer = await buildScreenerWorkbook({
-      propertyName: body.propertyName || SAMPLE_DEAL.propertyName,
-      address: body.address || SAMPLE_DEAL.address,
-      units: Number(body.units) > 0 ? Number(body.units) : SAMPLE_DEAL.units,
+      deal,
+      propertyName: body.propertyName || deal?.propertyName,
+      address: body.address || deal?.address,
+      units: Number(body.units) > 0 ? Number(body.units) : deal?.units,
       inputs: {
-        offerPrice: Number(body.offerPrice) > 0 ? Number(body.offerPrice) : SAMPLE_DEAL.askingPrice,
-        interestRate: Number(body.interestRate) > 0 ? Number(body.interestRate) : SAMPLE_DEAL.defaultInterestRate,
-        exitCap: Number(body.exitCap) > 0 ? Number(body.exitCap) : SAMPLE_DEAL.defaultExitCap,
-        haircut: typeof body.haircut === "number" ? body.haircut : SAMPLE_DEAL.defaultHaircut,
+        offerPrice: Number(body.offerPrice) > 0 ? Number(body.offerPrice) : deal?.askingPrice ?? 7_200_000,
+        interestRate: Number(body.interestRate) > 0 ? Number(body.interestRate) : deal?.defaultInterestRate ?? 0.0675,
+        exitCap: Number(body.exitCap) > 0 ? Number(body.exitCap) : deal?.defaultExitCap ?? 0.065,
+        haircut: typeof body.haircut === "number" ? body.haircut : deal?.defaultHaircut ?? 0.02,
       },
     });
+
+    const slug = (body.propertyName || deal?.propertyName || "Deal")
+      .replace(/[^a-zA-Z0-9]+/g, "_")
+      .slice(0, 32);
 
     return new NextResponse(new Uint8Array(buffer), {
       status: 200,
       headers: {
         "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "Content-Disposition": 'attachment; filename="SIA_Forensic_Screener_7Tab_Sample.xlsx"',
+        "Content-Disposition": `attachment; filename="SIA_Screener_7Tab_${slug}.xlsx"`,
         "Cache-Control": "no-store",
       },
     });

@@ -256,4 +256,11 @@ export type OmDealPackage = {
   taxParcels: OmTaxParcel[];
   triCase: OmTriCaseScenario[];
   capRateMatrix: OmCapRateRow[];
+  narrativeOverrides?: {
+    customThesis?: string;
+    contactName?: string;
+    contactEmail?: string;
+    contactPhone?: string;
+    customHighlight?: string;
+  };
 };

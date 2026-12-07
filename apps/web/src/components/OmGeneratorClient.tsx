@@ -5,13 +5,33 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import bueDealRaw from "@/data/bue_llc_deal.json";
 import { buildGatedOmView, parseSiaCsvText, parseSiaWorkbookBuffer } from "@/lib/om-parser";
+import { omPackageToScreenerDeal } from "@/lib/screener-engine";
 import type { OmAudienceMode, OmDealPackage, OmGateSettings } from "@/lib/om-types";
+import type { SavedDealWorkspace } from "@/lib/screener-types";
 import { fmtInt, fmtPct, fmtSignedUsd, fmtUsd, fmtX, trendGlyph } from "@/lib/format";
 
 export const ACTIVE_OM_STORAGE_KEY = "sia_active_om_deal_v1";
 const ACTIVE_OM_EVENT = "sia-active-om-change";
 
 const DEFAULT_DEAL = bueDealRaw as unknown as OmDealPackage;
+
+const AUDIENCE_MODES: Array<{ key: OmAudienceMode; label: string; desc: string }> = [
+  {
+    key: "lp_raise",
+    label: "LP / Co-GP Capital-Raise OM",
+    desc: "$825K SIA Target Basis · $860K All-In · $241,250 Sponsor Equity · 6 Catalysts",
+  },
+  {
+    key: "sell_side",
+    label: "Sell-Side Listing Marketing OM",
+    desc: "$1.00M Asking Price · 97.6% Occupancy · 100% Storable Cash Verified · Street-Rate Upside",
+  },
+  {
+    key: "lender_debt",
+    label: "Lender / Credit Financing Package",
+    desc: "$618,750 (75% LTV) · 1.43x -> 1.84x DSCR · $3,600/yr Zone AE Flood Reserve · 4 Tax Parcels",
+  },
+];
 
 function subscribeStoredOm(cb: () => void) {
   window.addEventListener("storage", cb);
@@ -34,32 +54,22 @@ function getStoredOmServer(): string {
   return "";
 }
 
-const AUDIENCE_MODES: Array<{ key: OmAudienceMode; label: string; desc: string }> = [
-  {
-    key: "lp_raise",
-    label: "LP / Co-GP Capital-Raise OM",
-    desc: "$825K SIA Target Basis · $860K All-In · $241,250 Sponsor Equity · 6 Catalysts",
-  },
-  {
-    key: "sell_side",
-    label: "Sell-Side Listing Marketing OM",
-    desc: "$1.00M Asking Price · 97.6% Occupancy · 100% Storable Cash Verified · Street-Rate Upside",
-  },
-  {
-    key: "lender_debt",
-    label: "Lender / Credit Financing Package",
-    desc: "$618,750 (75% LTV) · 1.43x -> 1.84x DSCR · $3,600/yr Zone AE Flood Reserve · 4 Tax Parcels",
-  },
-];
-
-export default function OmGeneratorClient() {
+export default function OmGeneratorClient({
+  initialSavedDeals,
+  dealsPersistenceMode,
+}: {
+  initialSavedDeals: SavedDealWorkspace[];
+  dealsPersistenceMode: "SUPABASE_LIVE" | "SESSION_PERSISTED";
+}) {
   const searchParams = useSearchParams();
   const fromScreener = searchParams.get("source") === "screener";
 
   const storedOmRaw = useSyncExternalStore(subscribeStoredOm, getStoredOmRaw, getStoredOmServer);
   const [uploadedDeal, setUploadedDeal] = useState<OmDealPackage | null>(null);
+  const [savedDeals, setSavedDeals] = useState<SavedDealWorkspace[]>(initialSavedDeals);
+  const [pickerValue, setPickerValue] = useState<string>("active");
 
-  const deal = useMemo<OmDealPackage>(() => {
+  const baseDeal = useMemo<OmDealPackage>(() => {
     if (uploadedDeal) return uploadedDeal;
     if (fromScreener && storedOmRaw) {
       try {
@@ -72,6 +82,30 @@ export default function OmGeneratorClient() {
     return DEFAULT_DEAL;
   }, [uploadedDeal, fromScreener, storedOmRaw]);
 
+  // Inline OM Narrative & Contact Editor
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [titleOverride, setTitleOverride] = useState("");
+  const [customThesis, setCustomThesis] = useState("");
+  const [contactName, setContactName] = useState("");
+  const [contactEmail, setContactEmail] = useState("");
+  const [contactPhone, setContactPhone] = useState("");
+  const [customHighlight, setCustomHighlight] = useState("");
+
+  const deal = useMemo<OmDealPackage>(
+    () => ({
+      ...baseDeal,
+      title: titleOverride.trim() || baseDeal.title,
+      narrativeOverrides: {
+        customThesis: customThesis.trim() || undefined,
+        contactName: contactName.trim() || undefined,
+        contactEmail: contactEmail.trim() || undefined,
+        contactPhone: contactPhone.trim() || undefined,
+        customHighlight: customHighlight.trim() || undefined,
+      },
+    }),
+    [baseDeal, titleOverride, customThesis, contactName, contactEmail, contactPhone, customHighlight],
+  );
+
   const [audience, setAudience] = useState<OmAudienceMode>("lp_raise");
   const [gates, setGates] = useState<OmGateSettings>({
     redactTenantPii: true,
@@ -82,11 +116,28 @@ export default function OmGeneratorClient() {
   const [dragActive, setDragActive] = useState(false);
   const [csvPasteOpen, setCsvPasteOpen] = useState(false);
   const [csvDraft, setCsvDraft] = useState("");
-  const [busyAction, setBusyAction] = useState<"docx" | "xlsx" | "parse" | null>(null);
+  const [busyAction, setBusyAction] = useState<"docx" | "xlsx" | "parse" | "save" | null>(null);
   const [statusMsg, setStatusMsg] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const view = useMemo(() => buildGatedOmView(deal, gates, audience), [deal, gates, audience]);
+
+  const handleDealPicker = (val: string) => {
+    setPickerValue(val);
+    if (val === "bue_staged") {
+      setUploadedDeal(DEFAULT_DEAL);
+      setStatusMsg("Switched Active Deal to Staged BUE, LLC 4-Property Portfolio.");
+      return;
+    }
+    const found = savedDeals.find((d) => d.id === val);
+    if (found) {
+      const om = found.omPackage ?? found.screenerDeal.omPackage;
+      if (om) {
+        setUploadedDeal(om);
+        setStatusMsg(`Loaded "${found.title}" from Saved Deals Pipeline.`);
+      }
+    }
+  };
 
   const handleFileIntake = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -106,6 +157,7 @@ export default function OmGeneratorClient() {
         throw new Error("Unsupported file type. Upload an SIA .xlsx workbook or .csv rent roll / P&L.");
       }
       setUploadedDeal(parsed);
+      setPickerValue("active");
       try {
         window.sessionStorage.setItem(ACTIVE_OM_STORAGE_KEY, JSON.stringify(parsed));
         window.dispatchEvent(new Event(ACTIVE_OM_EVENT));
@@ -129,6 +181,40 @@ export default function OmGeneratorClient() {
       setStatusMsg(`Parsed pasted CSV schedule (${parsed.totalUnits} units) into OM Studio.`);
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Unable to parse pasted CSV.");
+    }
+  };
+
+  const handleSaveOmToPipeline = async () => {
+    setBusyAction("save");
+    try {
+      const screenerEquiv = omPackageToScreenerDeal(deal);
+      const res = await fetch("/api/deals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: deal.id.startsWith("deal-") ? deal.id : undefined,
+          title: deal.title,
+          address: deal.market,
+          assetClass: "Self-Storage / Commercial",
+          units: deal.totalUnits,
+          askingPrice: deal.askingPrice,
+          offerPrice: deal.siaTargetPrice,
+          screenerDeal: screenerEquiv,
+          omPackage: deal,
+        }),
+      });
+      const json = (await res.json()) as { saved?: SavedDealWorkspace; error?: string };
+      if (!res.ok || !json.saved) {
+        setStatusMsg(json.error || "Failed to save OM package to pipeline.");
+        return;
+      }
+      setSavedDeals((prev) => [json.saved!, ...prev.filter((d) => d.id !== json.saved!.id)]);
+      setPickerValue(json.saved.id);
+      setStatusMsg(`Saved "${json.saved.title}" OM Package to Pipeline (${dealsPersistenceMode}).`);
+    } catch {
+      setStatusMsg("Network error saving OM Package.");
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -212,8 +298,17 @@ export default function OmGeneratorClient() {
           <button
             type="button"
             className="btn"
+            disabled={busyAction === "save"}
+            onClick={handleSaveOmToPipeline}
+          >
+            {busyAction === "save" ? "Saving..." : "Save OM Package to Pipeline"}
+          </button>
+          <button
+            type="button"
+            className="btn"
             onClick={() => {
               setUploadedDeal(null);
+              setPickerValue("bue_staged");
               try {
                 window.sessionStorage.removeItem(ACTIVE_OM_STORAGE_KEY);
                 window.dispatchEvent(new Event(ACTIVE_OM_EVENT));
@@ -233,6 +328,118 @@ export default function OmGeneratorClient() {
           {statusMsg}
         </div>
       ) : null}
+
+      {/* Active Deal Picker + Inline Narrative & Contact Editor (hidden on print) */}
+      <section className="card-alt stack-md no-print" aria-label="Active deal picker and narrative editor">
+        <div className="row-between">
+          <div className="row-wrap" style={{ flex: "1 1 320px" }}>
+            <label htmlFor="om-deal-picker" className="kpi-label">
+              Active Deal Picker ({savedDeals.length} saved):
+            </label>
+            <select
+              id="om-deal-picker"
+              className="input"
+              style={{ width: "auto", minWidth: 280 }}
+              value={pickerValue}
+              onChange={(e) => handleDealPicker(e.target.value)}
+            >
+              <option value="active">Current Active Deal ({deal.title})</option>
+              <option value="bue_staged">Staged: BUE, LLC 4-Property Portfolio (123 Units)</option>
+              {savedDeals.map((d) => (
+                <option key={d.id} value={d.id}>
+                  Pipeline: {d.title} ({d.units}u · {fmtUsd(d.offerPrice || d.askingPrice)})
+                </option>
+              ))}
+            </select>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-expanded={editorOpen}
+            onClick={() => setEditorOpen((v) => !v)}
+          >
+            {editorOpen ? "Hide Narrative & Contact Editor" : "Edit OM Narrative & Contact"}
+          </button>
+        </div>
+
+        {editorOpen ? (
+          <div className="grid-3">
+            <div>
+              <label htmlFor="om-edit-title" className="kpi-label">
+                Deal Title Override
+              </label>
+              <input
+                id="om-edit-title"
+                className="input"
+                value={titleOverride}
+                onChange={(e) => setTitleOverride(e.target.value)}
+                placeholder={baseDeal.title}
+              />
+            </div>
+            <div>
+              <label htmlFor="om-edit-cname" className="kpi-label">
+                Sponsor / Broker Contact Name
+              </label>
+              <input
+                id="om-edit-cname"
+                className="input"
+                value={contactName}
+                onChange={(e) => setContactName(e.target.value)}
+                placeholder="e.g., Managing Partner"
+              />
+            </div>
+            <div>
+              <label htmlFor="om-edit-cemail" className="kpi-label">
+                Contact Email
+              </label>
+              <input
+                id="om-edit-cemail"
+                className="input"
+                value={contactEmail}
+                onChange={(e) => setContactEmail(e.target.value)}
+                placeholder="deals@firm.com"
+              />
+            </div>
+            <div>
+              <label htmlFor="om-edit-cphone" className="kpi-label">
+                Contact Phone
+              </label>
+              <input
+                id="om-edit-cphone"
+                className="input"
+                value={contactPhone}
+                onChange={(e) => setContactPhone(e.target.value)}
+                placeholder="(402) 555-0190"
+              />
+            </div>
+            <div>
+              <label htmlFor="om-edit-highlight" className="kpi-label">
+                Custom Sponsor Highlight
+              </label>
+              <input
+                id="om-edit-highlight"
+                className="input"
+                value={customHighlight}
+                onChange={(e) => setCustomHighlight(e.target.value)}
+                placeholder="e.g., 75% senior bank term sheet in hand"
+              />
+            </div>
+            <div style={{ gridColumn: "1 / -1" }}>
+              <label htmlFor="om-edit-thesis" className="kpi-label">
+                Executive Thesis Override
+              </label>
+              <textarea
+                id="om-edit-thesis"
+                rows={3}
+                className="input"
+                value={customThesis}
+                onChange={(e) => setCustomThesis(e.target.value)}
+                placeholder="Leave blank to use audience-specific SIA synthesized thesis..."
+              />
+            </div>
+          </div>
+        ) : null}
+      </section>
 
       {/* Intake Bar + Export Action Strip (hidden on print) */}
       <section className="card stack-md no-print" aria-label="OM Studio intake and exports">
@@ -305,7 +512,7 @@ export default function OmGeneratorClient() {
           <div className="stack-sm">
             <h3>Publication Exports</h3>
             <p className="muted" style={{ margin: 0, fontSize: "0.86rem" }}>
-              All exports enforce the active Audience Mode and F21 Pre-Publication Forensic &amp; Privacy Gates below.
+              All exports enforce the active Audience Mode, narrative overrides, and F21 Pre-Publication Gates below.
             </p>
             <div className="grid-2">
               <button type="button" className="btn btn-primary" onClick={handlePrintPdf}>
@@ -374,7 +581,6 @@ export default function OmGeneratorClient() {
           </div>
 
           <div className="grid-3">
-            {/* Gate 1: Tenant PII Redaction (Default ON) */}
             <div className="card-alt stack-sm">
               <div className="row-between">
                 <strong>Tenant PII Redaction</strong>
@@ -402,7 +608,6 @@ export default function OmGeneratorClient() {
               </button>
             </div>
 
-            {/* Gate 2: Year 10 Loan-Payoff Sign Reconciliation (Default ON) */}
             <div className="card-alt stack-sm">
               <div className="row-between">
                 <strong>Yr 10 Loan-Payoff Reconciliation</strong>
@@ -415,9 +620,7 @@ export default function OmGeneratorClient() {
                 <span className="mono">&minus;{fmtUsd(deal.dcfSummary.loanPayoffAtExit)}</span> at exit:{" "}
                 <strong>{fmtUsd(deal.dcfSummary.yr10LeveredCfReconciled)}</strong> Yr 10 CF /{" "}
                 <strong>{fmtPct(deal.dcfSummary.leveredIrrReconciled, 2)}</strong> IRR /{" "}
-                <strong>{fmtX(deal.dcfSummary.leveredEmReconciled)}</strong> EM (vs. raw{" "}
-                {fmtUsd(deal.dcfSummary.yr10LeveredCfRaw)} / {fmtPct(deal.dcfSummary.leveredIrrRaw, 2)} /{" "}
-                {fmtX(deal.dcfSummary.leveredEmRaw)}).
+                <strong>{fmtX(deal.dcfSummary.leveredEmReconciled)}</strong> EM.
               </p>
               <button
                 type="button"
@@ -436,7 +639,6 @@ export default function OmGeneratorClient() {
               </button>
             </div>
 
-            {/* Gate 3: Pre-NDA Blind Teaser Mode */}
             <div className="card-alt stack-sm">
               <div className="row-between">
                 <strong>Pre-NDA Blind Teaser</strong>
@@ -445,7 +647,7 @@ export default function OmGeneratorClient() {
                 </span>
               </div>
               <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>
-                Anonymizes street addresses, entity name (&ldquo;4-Property US-30 / I-29 Corridor Self-Storage Portfolio — Harrison County, IA&rdquo;), and parcel IDs for pre-NDA outbound blasts.
+                Anonymizes street addresses, entity name, and parcel IDs for pre-NDA outbound blasts.
               </p>
               <button
                 type="button"
@@ -498,9 +700,7 @@ export default function OmGeneratorClient() {
         </div>
       </section>
 
-      {/* =====================================================================
-          INSTITUTIONAL PUBLICATION OM PREVIEW (Printable Multi-Section Document)
-          ===================================================================== */}
+      {/* INSTITUTIONAL PUBLICATION OM PREVIEW */}
       <article className="stack-lg om-publication" aria-label="Institutional Offering Memorandum Preview">
         {/* Section 1: Cover Block */}
         <section className="card stack-md print-section">
@@ -515,6 +715,16 @@ export default function OmGeneratorClient() {
               {view.displayEntity} · {view.displayMarket} · {deal.totalUnits} Total Units ·{" "}
               {fmtInt(deal.grossSqft)} Assessor SF ({fmtInt(deal.netRentableSqft)} NRSF)
             </p>
+            {deal.narrativeOverrides?.contactName || deal.narrativeOverrides?.contactEmail ? (
+              <p style={{ margin: 0, fontSize: "0.9rem" }}>
+                <strong>Deal Contact:</strong> {deal.narrativeOverrides.contactName || "Sponsor Team"}{" "}
+                {deal.narrativeOverrides.contactEmail ? `· ${deal.narrativeOverrides.contactEmail}` : ""}{" "}
+                {deal.narrativeOverrides.contactPhone ? `· ${deal.narrativeOverrides.contactPhone}` : ""}
+              </p>
+            ) : null}
+            {deal.narrativeOverrides?.customHighlight ? (
+              <div className="pill pill-ok">{deal.narrativeOverrides.customHighlight}</div>
+            ) : null}
           </div>
           <div className="grid-4">
             <div className="card-alt stack-sm">
@@ -571,11 +781,13 @@ export default function OmGeneratorClient() {
         <section className="card stack-md print-section" aria-labelledby="om-exec-heading">
           <h2 id="om-exec-heading">1. Executive Thesis &amp; Return Matrix</h2>
           <p style={{ margin: 0 }}>
-            {audience === "sell_side"
-              ? `Offered at ${fmtUsd(deal.askingPrice)} (${fmtUsd(deal.askingPrice / Math.max(1, deal.totalUnits))}/unit), ${view.displayTitle} delivers 97.6% physical occupancy, 100% Storable Easy software & bank-deposit cash verification ($111,990 annualized YTD run-rate), and immediate upside from passing through 7% Iowa sales tax and bringing below-market legacy rents up to regional street rates.`
-              : audience === "lender_debt"
-                ? `Structured on ${fmtUsd(deal.loanPrincipal)} senior debt (${Math.round(deal.ltv * 100)}% LTV on ${fmtUsd(deal.siaTargetPrice)} target basis, 6.75% fixed, 25-year amortization), the portfolio covers debt service at 1.43x in Year 1 and 1.84x in Year 2 after explicitly budgeting $3,600/yr for FEMA Zone AE flood insurance and 5.0% remote management.`
-                : `Targeting a ${fmtUsd(deal.siaTargetPrice)} acquisition basis (${fmtUsd(deal.allInCost)} all-in capitalized cost; ${fmtUsd(deal.sponsorEquity)} sponsor equity), SIA underwriting unlocks immediate Day-1 cash flow via 7% Iowa sales tax passthrough, Iowa Code Ch. 578A delinquency remediation, ECRI to market street rates, and permanent preservation of 4 separate $150,000 non-contiguous Iowa commercial tax rollback caps.`}
+            {deal.narrativeOverrides?.customThesis
+              ? deal.narrativeOverrides.customThesis
+              : audience === "sell_side"
+                ? `Offered at ${fmtUsd(deal.askingPrice)} (${fmtUsd(deal.askingPrice / Math.max(1, deal.totalUnits))}/unit), ${view.displayTitle} delivers ${(deal.physicalOccupancyPct * 100).toFixed(1)}% physical occupancy and immediate upside from market street-rate normalization.`
+                : audience === "lender_debt"
+                  ? `Structured on ${fmtUsd(deal.loanPrincipal)} senior debt (${Math.round(deal.ltv * 100)}% LTV on ${fmtUsd(deal.siaTargetPrice)} target basis, ${(deal.interestRate * 100).toFixed(2)}% fixed, ${deal.amortYears}-year amortization), covering debt service at ${(deal.dcfYears[1]?.dscr ?? 1.43).toFixed(2)}x in Year 1 and ${(deal.dcfYears[2]?.dscr ?? 1.84).toFixed(2)}x in Year 2.`
+                  : `Targeting a ${fmtUsd(deal.siaTargetPrice)} acquisition basis (${fmtUsd(deal.allInCost)} all-in capitalized cost; ${fmtUsd(deal.sponsorEquity)} sponsor equity), SIA underwriting projects a 10-year reconciled levered IRR of ${fmtPct(view.leveredIrr, 2)} (${fmtX(view.leveredEm)} equity multiple).`}
           </p>
           <div className="table-wrap">
             <table className="data-table">
@@ -628,7 +840,7 @@ export default function OmGeneratorClient() {
           </div>
         </section>
 
-        {/* Section 3: 4-Facility Allocation Table */}
+        {/* Section 3: Facility Allocation Table */}
         <section className="card stack-md print-section" aria-labelledby="om-fac-heading">
           <h2 id="om-fac-heading">2. Portfolio Facility Breakdown &amp; Allocation</h2>
           <div className="table-wrap">
@@ -650,7 +862,7 @@ export default function OmGeneratorClient() {
                     {audience === "sell_side" ? "Allocated Ask" : "SIA Target Alloc."}
                   </th>
                   <th scope="col" className="num">
-                    Seller 2026 NOI
+                    Seller / Yr 1 NOI
                   </th>
                   <th scope="col" className="num">
                     SIA Yr 2 NOI
@@ -691,9 +903,9 @@ export default function OmGeneratorClient() {
           </div>
         </section>
 
-        {/* Section 4: 6 Core Forensic Findings */}
+        {/* Section 4: Core Forensic Findings */}
         <section className="card stack-md print-section" aria-labelledby="om-findings-heading">
-          <h2 id="om-findings-heading">3. Six Core SIA Value-Creation Catalysts &amp; Forensic Findings</h2>
+          <h2 id="om-findings-heading">3. Core SIA Value-Creation Catalysts &amp; Forensic Findings</h2>
           <div className="grid-2">
             {deal.forensicFindings.map((item) => (
               <div key={item.id} className="card-alt stack-sm">
@@ -709,9 +921,9 @@ export default function OmGeneratorClient() {
           </div>
         </section>
 
-        {/* Section 5: Facility P&L Reconstruction & Storable Easy 10-Mo Cash Verification */}
+        {/* Section 5: P&L Reconstruction & Storable Easy */}
         <section className="card stack-md print-section" aria-labelledby="om-pnl-heading">
-          <h2 id="om-pnl-heading">4. Forensic P&amp;L Reconstruction &amp; Storable Easy 10-Mo Cash Verification</h2>
+          <h2 id="om-pnl-heading">4. Forensic P&amp;L Reconstruction &amp; Cash Verification</h2>
           <div className="table-wrap">
             <table className="data-table">
               <caption>Seller Reported vs. SIA Normalized Portfolio P&amp;L</caption>
@@ -719,7 +931,7 @@ export default function OmGeneratorClient() {
                 <tr>
                   <th scope="col">Line Item</th>
                   <th scope="col" className="num">
-                    Seller 2026 Est
+                    Seller / Pro Forma
                   </th>
                   <th scope="col" className="num">
                     SIA Yr 1 Norm.
@@ -813,7 +1025,7 @@ export default function OmGeneratorClient() {
           ) : null}
         </section>
 
-        {/* Section 6: 123-Unit Mix & Regional Comp Grid */}
+        {/* Section 6: Unit Mix & Regional Comps */}
         {deal.unitMix.length > 0 ? (
           <section className="card stack-md print-section" aria-labelledby="om-mix-heading">
             <h2 id="om-mix-heading">5. Master Unit Mix ({deal.totalUnits} Units) &amp; Regional Comp Grid</h2>
@@ -849,7 +1061,11 @@ export default function OmGeneratorClient() {
                     <tr key={`${u.facility}-${u.unitGroup}-${idx}`} className={u.isSubtotal ? "row-total" : undefined}>
                       <td>
                         {gates.blindTeaser
-                          ? u.facility.replace(/Willow Park.*/i, "Facility A").replace(/Secure Storage.*9th.*/i, "Facility B").replace(/Secure Storage.*6th.*/i, "Facility C").replace(/Secure Storage.*12th.*/i, "Facility D")
+                          ? u.facility
+                              .replace(/Willow Park.*/i, "Facility A")
+                              .replace(/Secure Storage.*9th.*/i, "Facility B")
+                              .replace(/Secure Storage.*6th.*/i, "Facility C")
+                              .replace(/Secure Storage.*12th.*/i, "Facility D")
                           : u.facility}
                       </td>
                       <td>{u.unitType || u.unitGroup}</td>
@@ -868,7 +1084,7 @@ export default function OmGeneratorClient() {
             {deal.regionalComps.length > 0 ? (
               <div className="table-wrap">
                 <table className="data-table">
-                  <caption>Regional Self-Storage Street Rate Benchmarks (Missouri Valley / Blair / Council Bluffs)</caption>
+                  <caption>Regional Self-Storage Street Rate Benchmarks</caption>
                   <thead>
                     <tr>
                       <th scope="col">Competitor / Benchmark</th>
@@ -990,15 +1206,15 @@ export default function OmGeneratorClient() {
           </div>
         </section>
 
-        {/* Section 8: Harrison County 4 x $150k Tax Rollback Moat & Zone AE Table */}
+        {/* Section 8: Tax Rollback & Flood Zone */}
         {deal.taxParcels.length > 0 ? (
           <section className="card stack-md print-section" aria-labelledby="om-tax-heading">
             <h2 id="om-tax-heading">
-              7. Harrison County 4 &times; $150k Tax Rollback Moat (${deal.taxRollbackSavingsAnnual.toLocaleString()}/yr) &amp; FEMA Zone AE
+              7. Tax Rollback Assessment Moat &amp; FEMA Flood Zone Analysis
             </h2>
             <div className="table-wrap">
               <table className="data-table">
-                <caption>4 Non-Contiguous Commercial Tax Parcels &amp; FEMA Flood Risk</caption>
+                <caption>Commercial Tax Parcels &amp; FEMA Flood Risk</caption>
                 <thead>
                   <tr>
                     <th scope="col">Parcel</th>
@@ -1050,13 +1266,13 @@ export default function OmGeneratorClient() {
           </section>
         ) : null}
 
-        {/* Section 9: F36-B Tri-Case & Cap-Rate Matrix (Hidden in Sell-Side buyer mode) */}
+        {/* Section 9: Tri-Case & Cap-Rate Matrix */}
         {!view.hideBuyerCeilings && deal.triCase.length > 0 ? (
           <section className="card stack-md print-section" aria-labelledby="om-tricase-heading">
             <h2 id="om-tricase-heading">8. SIA F36-B Tri-Case Scenario &amp; Cap-Rate Sensitivity Matrix</h2>
             <div className="table-wrap">
               <table className="data-table">
-                <caption>Probability-Weighted Tri-Case Underwriting (Bull 25% / Base 55% / Bear 20%)</caption>
+                <caption>Probability-Weighted Tri-Case Underwriting</caption>
                 <thead>
                   <tr>
                     <th scope="col">Scenario</th>
@@ -1085,7 +1301,7 @@ export default function OmGeneratorClient() {
                 </thead>
                 <tbody>
                   {deal.triCase.map((t, idx) => {
-                    const isBase = idx === 1;
+                    const isBase = idx === 1 || deal.triCase.length === 1;
                     const irr = isBase ? view.leveredIrr : t.irr10YrReconciled;
                     const em = isBase ? view.leveredEm : t.emReconciled;
                     return (
@@ -1161,11 +1377,11 @@ export default function OmGeneratorClient() {
           </section>
         ) : null}
 
-        {/* Section 10: Delinquency Audit Ledger + SIA Confidentiality & Non-Advisory Disclaimers */}
+        {/* Section 10: Delinquency Audit Ledger + SIA Disclaimers */}
         <section className="card stack-md print-section" aria-labelledby="om-delinq-heading">
           <div className="row-between">
             <h2 id="om-delinq-heading">
-              9. Delinquency &amp; Iowa Code Ch. 578A Audit Ledger ({deal.delinquentUnitsCount} Units ·{" "}
+              9. Delinquency &amp; Statutory Audit Ledger ({deal.delinquentUnitsCount} Units ·{" "}
               {fmtUsd(deal.delinquentTotalBalance)} Past Due)
             </h2>
             <span className={gates.redactTenantPii ? "pill pill-ok" : "pill pill-bad"}>
@@ -1229,7 +1445,11 @@ export default function OmGeneratorClient() {
                 </tbody>
               </table>
             </div>
-          ) : null}
+          ) : (
+            <p className="muted" style={{ margin: 0 }}>
+              No unit-level delinquency ledger uploaded for this deal; tenant PII gate remains armed.
+            </p>
+          )}
 
           <div className="disclaimer-box" role="note">
             <strong>Confidentiality &amp; Mandatory SIA Non-Advisory Notice:</strong> This Offering Memorandum package was
