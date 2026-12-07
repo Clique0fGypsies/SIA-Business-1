@@ -397,8 +397,8 @@ def generate_underwriting_workbook(
     ws4.cell(23, 1, "Net Reversion / Sale Proceeds (Yr 10)").font = FONT_FORMULA
     for col in range(2, 12):
         ws4.cell(23, col, 0).font = FONT_INPUT
-    # Gross exit = Yr10 NOI * (1+g) / ExitCap * (1-SellCost) - Remaining Loan Balance (FV of loan at month 120)
-    ws4.cell(23, 12, "=(L20*(1+$B$13)/$B$14)*(1-$B$15)-FV($B$10/12,120,-$B$12/12,$B$8)").font = FONT_FORMULA
+    # Gross exit = Yr10 NOI * (1+g) / ExitCap * (1-SellCost) + FV(r,120,-pmt,+pv) [FV returns negative balance]
+    ws4.cell(23, 12, "=(L20*(1+$B$13)/$B$14)*(1-$B$15)+FV($B$10/12,120,-$B$12/12,$B$8)").font = FONT_FORMULA
 
     # Row 24: Total Levered Cash Flow (for IRR)
     ws4.cell(24, 1, "Total Levered Cash Flow (Equity)").font = FONT_FORMULA_BOLD

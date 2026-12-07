@@ -36,6 +36,7 @@ const NAV_ITEMS = [
   { href: "/", label: "Overview & Pricing", shortcut: "G H" },
   { href: "/signal", label: "SIA Signal", shortcut: "G S" },
   { href: "/screener", label: "Forensic Screener", shortcut: "G F" },
+  { href: "/om-generator", label: "OM Studio", shortcut: "G O" },
   { href: "/admin", label: "Command Center", shortcut: "G A" },
 ];
 
@@ -45,6 +46,7 @@ const QUICK_COMMANDS = [
   { id: "go-signal-distress", label: "SIA Signal — Stacked Distress & Debt Maturity", href: "/signal?tab=signals" },
   { id: "go-signal-tour", label: "SIA Signal — Drive-By / Tour Mode (GPS)", href: "/signal?tab=tour" },
   { id: "go-screener", label: "SIA Forensic Screener — OM & What-If Sandbox (/screener)", href: "/screener" },
+  { id: "go-om-studio", label: "SIA OM Studio — Institutional Offering Memorandum (/om-generator)", href: "/om-generator" },
   { id: "go-admin", label: "SIA Command Center — Principal Ops (/admin)", href: "/admin" },
 ];
 

@@ -662,3 +662,68 @@ pre.copy-block {
   max-height: 320px;
   overflow-y: auto;
 }
+
+/* Institutional Print / Save-as-PDF Styles */
+@media print {
+  @page {
+    size: letter portrait;
+    margin: 0.5in;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    font-size: 10pt;
+    line-height: 1.38;
+  }
+
+  .site-header,
+  .site-footer,
+  .skip-link,
+  .no-print {
+    display: none !important;
+  }
+
+  .container {
+    max-width: 100% !important;
+    padding: 0 !important;
+  }
+
+  .page-main {
+    padding: 0 !important;
+  }
+
+  .card,
+  .card-alt {
+    background: #ffffff !important;
+    color: #000000 !important;
+    border: 1px solid #94a3b8 !important;
+    box-shadow: none !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .print-section {
+    break-inside: auto;
+    page-break-inside: auto;
+    margin-bottom: 14pt;
+  }
+
+  table.data-table {
+    font-size: 8.5pt;
+  }
+
+  table.data-table th,
+  table.data-table td {
+    padding: 4pt 6pt;
+    border-color: #94a3b8 !important;
+    color: #000000 !important;
+  }
+
+  .pill {
+    border: 1px solid #334155 !important;
+    color: #000000 !important;
+    background: #f1f5f9 !important;
+  }
+}

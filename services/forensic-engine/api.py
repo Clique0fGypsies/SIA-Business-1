@@ -8,6 +8,7 @@ Endpoints:
   - POST /screen         : Run F21 Forensic Audit + DSCR/Valuation + Human Tacticals
   - POST /what-if        : 4-Slider instant What-If recalculation
   - POST /export-xlsx    : Generate & download validated 7-tab live-formula .xlsx workbook
+  - POST /generate-om    : Generate SIA Institutional Offering Memorandum (JSON, MD, DOCX, XLSX)
 """
 
 from __future__ import annotations
@@ -15,15 +16,25 @@ from __future__ import annotations
 import re
 import tempfile
 from pathlib import Path
+from typing import Literal, Optional
 
 from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from __init__ import BRAND_NAME, NON_ADVISORY_DISCLAIMER, PRODUCT_NAME, PRODUCT_TAGLINE, __version__
 from excel_generator import generate_underwriting_workbook
 from f21_audit import F21AuditResult, load_corpus_benchmarks, run_f21_forensic_audit
 from intake import DealIntake, build_sample_deal_intake
+from om_generator import (
+    AudienceMode,
+    OmDealModel,
+    generate_om_docx,
+    generate_om_supplement_xlsx,
+    parse_bue_workbook,
+    parse_csv_deal_to_om,
+    render_om_markdown,
+)
 from tacticals import HumanTacticalsPack, generate_tacticals
 from valuation_dscr import ValuationResult, WhatIfResult, recalculate_what_if, run_valuation_and_dscr
 
@@ -139,4 +150,90 @@ def export_xlsx(req: ScreenRequest) -> FileResponse:
         path=str(out_path),
         filename=out_path.name,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+class GenerateOmRequest(BaseModel):
+    audience_mode: AudienceMode = AudienceMode.LP_CAPITAL_RAISE
+    redact_tenant_pii: bool = True
+    reconcile_yr10_payoff: bool = True
+    blind_teaser: bool = False
+    output_format: Literal["json", "md", "docx", "xlsx"] = "json"
+    csv_text: Optional[str] = None
+    deal_name: str = "BUE, LLC 4-Property Self-Storage Portfolio"
+
+
+@app.post("/generate-om", response_model=None)
+def generate_om(req: GenerateOmRequest):
+    """Generate an Institutional Offering Memorandum from the staged 7-tab workbook or SIA CSV."""
+    model: OmDealModel = (
+        parse_csv_deal_to_om(req.csv_text, deal_name=req.deal_name)
+        if req.csv_text
+        else parse_bue_workbook()
+    )
+    if req.output_format == "md":
+        md = render_om_markdown(
+            model,
+            audience_mode=req.audience_mode,
+            redact_tenant_pii=req.redact_tenant_pii,
+            reconcile_yr10_payoff=req.reconcile_yr10_payoff,
+            blind_teaser=req.blind_teaser,
+        )
+        return PlainTextResponse(md, media_type="text/markdown")
+
+    if req.output_format == "docx":
+        tmp_dir = Path(tempfile.mkdtemp(prefix="sia_om_docx_"))
+        out_docx = tmp_dir / "SIA_Offering_Memorandum.docx"
+        generate_om_docx(
+            model,
+            out_docx,
+            audience_mode=req.audience_mode,
+            redact_tenant_pii=req.redact_tenant_pii,
+            reconcile_yr10_payoff=req.reconcile_yr10_payoff,
+            blind_teaser=req.blind_teaser,
+        )
+        return FileResponse(
+            path=str(out_docx),
+            filename=out_docx.name,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+
+    if req.output_format == "xlsx":
+        tmp_dir = Path(tempfile.mkdtemp(prefix="sia_om_xlsx_"))
+        out_xlsx = tmp_dir / "SIA_OM_Financial_Supplement.xlsx"
+        generate_om_supplement_xlsx(
+            model,
+            out_xlsx,
+            redact_tenant_pii=req.redact_tenant_pii,
+            reconcile_yr10_payoff=req.reconcile_yr10_payoff,
+        )
+        return FileResponse(
+            path=str(out_xlsx),
+            filename=out_xlsx.name,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+    # Default JSON response (respects redaction & reconciliation toggles!)
+    safe_delinq = [
+        d.model_copy(update={"tenant_raw": d.tenant_display if req.redact_tenant_pii else d.tenant_raw})
+        for d in model.delinquencies
+    ]
+    safe_model = model.model_copy(update={"delinquencies": safe_delinq})
+    return JSONResponse(
+        content={
+            "brand": BRAND_NAME,
+            "audience_mode": req.audience_mode.value,
+            "redact_tenant_pii": req.redact_tenant_pii,
+            "reconcile_yr10_payoff": req.reconcile_yr10_payoff,
+            "blind_teaser": req.blind_teaser,
+            "deal": safe_model.model_dump(),
+            "markdown_preview": render_om_markdown(
+                model,
+                audience_mode=req.audience_mode,
+                redact_tenant_pii=req.redact_tenant_pii,
+                reconcile_yr10_payoff=req.reconcile_yr10_payoff,
+                blind_teaser=req.blind_teaser,
+            ),
+            "disclaimer": NON_ADVISORY_DISCLAIMER,
+        }
     )

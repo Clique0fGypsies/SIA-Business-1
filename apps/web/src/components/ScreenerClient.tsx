@@ -1,9 +1,13 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
+import bueDealRaw from "@/data/bue_llc_deal.json";
 import { SAMPLE_DEAL, type EpistemicTag } from "@/lib/sample-screener";
 import { type ScreenerWorkspacePayload } from "@/lib/live-data";
+import { parseSiaCsvText, parseSiaWorkbookBuffer } from "@/lib/om-parser";
+import type { OmDealPackage } from "@/lib/om-types";
+import { ACTIVE_OM_STORAGE_KEY } from "@/components/OmGeneratorClient";
 import {
   cocStatus,
   debtYieldStatus,
@@ -45,6 +49,7 @@ function statusPillClass(label: "PASS" | "WATCH" | "FAIL"): string {
 export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspacePayload }) {
   const { provenance, macro, corpus } = liveData;
   const searchParams = useSearchParams();
+  const router = useRouter();
 
   // Pre-fill from /signal "Screen This Deal ->" handoff if present
   const handoffAddress = searchParams.get("address");
@@ -52,12 +57,21 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
   const handoffPriceRaw = Number(searchParams.get("price"));
   const handoffUnitsRaw = Number(searchParams.get("units"));
 
-  const dealAddress = handoffAddress || SAMPLE_DEAL.address;
-  const dealPropertyName = handoffAddress ? handoffAddress.split(",")[0] : SAMPLE_DEAL.propertyName;
-  const dealType = handoffType || SAMPLE_DEAL.propertyType;
-  const dealUnits = Number.isFinite(handoffUnitsRaw) && handoffUnitsRaw > 0 ? handoffUnitsRaw : SAMPLE_DEAL.units;
+  const [parsedDeal, setParsedDeal] = useState<OmDealPackage | null>(null);
+
+  const dealAddress = parsedDeal?.market || handoffAddress || SAMPLE_DEAL.address;
+  const dealPropertyName =
+    parsedDeal?.title || (handoffAddress ? handoffAddress.split(",")[0] : SAMPLE_DEAL.propertyName);
+  const dealType = parsedDeal ? "Self-Storage / Commercial (Live Parsed)" : handoffType || SAMPLE_DEAL.propertyType;
+  const dealUnits =
+    parsedDeal?.totalUnits || (Number.isFinite(handoffUnitsRaw) && handoffUnitsRaw > 0 ? handoffUnitsRaw : SAMPLE_DEAL.units);
   const initialPrice =
-    Number.isFinite(handoffPriceRaw) && handoffPriceRaw >= 500_000 ? handoffPriceRaw : SAMPLE_DEAL.askingPrice;
+    parsedDeal?.siaTargetPrice ||
+    (Number.isFinite(handoffPriceRaw) && handoffPriceRaw >= 500_000 ? handoffPriceRaw : SAMPLE_DEAL.askingPrice);
+  const baseNoi = parsedDeal
+    ? parsedDeal.facilities.reduce((a, f) => a + f.siaYr1Noi, 0) || SAMPLE_DEAL.noiRunRate
+    : SAMPLE_DEAL.noiRunRate;
+  const baseEgi = parsedDeal?.dcfYears[1]?.egi || SAMPLE_DEAL.egiRunRate;
 
   // 4 Thumb-Friendly What-If Sliders
   const [offerPrice, setOfferPrice] = useState<number>(initialPrice);
@@ -84,19 +98,19 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
     };
   }, []);
 
-  const priceMin = Math.max(1_000_000, Math.round(initialPrice * 0.55));
-  const priceMax = Math.round(initialPrice * 1.25);
+  const priceMin = Math.max(250_000, Math.round(initialPrice * 0.55));
+  const priceMax = Math.round(initialPrice * 1.35);
 
   const metrics = useMemo(
     () =>
       runWhatIf(
-        SAMPLE_DEAL.noiRunRate,
-        SAMPLE_DEAL.egiRunRate,
+        baseNoi,
+        baseEgi,
         dealUnits,
         { offerPrice, interestRate, exitCap, haircut },
         DEFAULT_DEBT,
       ),
-    [dealUnits, offerPrice, interestRate, exitCap, haircut],
+    [baseNoi, baseEgi, dealUnits, offerPrice, interestRate, exitCap, haircut],
   );
 
   const bands = useMemo(
@@ -108,14 +122,71 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
   const cocBadge = cocStatus(metrics.cashOnCash);
   const dyBadge = debtYieldStatus(metrics.debtYield);
 
-  const addFiles = (files: FileList | null) => {
+  const applyParsedOmDeal = (om: OmDealPackage, notice: string) => {
+    setParsedDeal(om);
+    setOfferPrice(om.siaTargetPrice);
+    setInterestRate(om.interestRate);
+    setExitCap(om.exitCap);
+    setHaircut(0);
+    try {
+      window.sessionStorage.setItem(ACTIVE_OM_STORAGE_KEY, JSON.stringify(om));
+    } catch {
+      // Ignore storage write errors.
+    }
+    setFeedback(notice);
+  };
+
+  const addFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
-    const added = Array.from(files).map((f) => ({
+    const fileArr = Array.from(files);
+    const added = fileArr.map((f) => ({
       name: f.name,
       sizeKb: Math.max(1, Math.round(f.size / 1024)),
     }));
     setStagedFiles((prev) => [...prev, ...added]);
-    setFeedback(`Staged ${added.length} VDR file(s) locally. Backend forensic parsing connects in Phase 2.`);
+
+    // Attempt live parse on the first .xlsx or .csv file
+    const structured = fileArr.find((f) => {
+      const n = f.name.toLowerCase();
+      return n.endsWith(".xlsx") || n.endsWith(".csv");
+    });
+    if (structured) {
+      try {
+        if (structured.name.toLowerCase().endsWith(".csv")) {
+          const text = await structured.text();
+          const om = parseSiaCsvText(text, structured.name);
+          applyParsedOmDeal(
+            om,
+            `Parsed ${structured.name} live (${om.totalUnits} units, basis ${fmtUsd(om.siaTargetPrice)}). Ready for OM Studio.`,
+          );
+          return;
+        } else {
+          const buf = await structured.arrayBuffer();
+          const om = await parseSiaWorkbookBuffer(buf, `Screener Upload: ${structured.name}`);
+          applyParsedOmDeal(
+            om,
+            `Parsed ${structured.name} live (${om.totalUnits} units, ${om.facilities.length} facilities, Year 10 payoff reconciled). Ready for OM Studio.`,
+          );
+          return;
+        }
+      } catch (err) {
+        setFeedback(
+          `Staged ${added.length} file(s), but could not parse ${structured.name}: ${err instanceof Error ? err.message : "unknown error"}`,
+        );
+        return;
+      }
+    }
+    setFeedback(`Staged ${added.length} VDR file(s) locally. Drop an .xlsx or .csv for instant live parsing.`);
+  };
+
+  const handleOpenOmStudio = () => {
+    const targetDeal = parsedDeal ?? (bueDealRaw as unknown as OmDealPackage);
+    try {
+      window.sessionStorage.setItem(ACTIVE_OM_STORAGE_KEY, JSON.stringify(targetDeal));
+    } catch {
+      // Ignore storage write errors.
+    }
+    router.push("/om-generator?source=screener");
   };
 
   const handleExportXlsx = async () => {
@@ -241,11 +312,14 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
           </button>
           <button
             type="button"
-            className="btn btn-primary"
+            className="btn"
             disabled={exporting}
             onClick={handleExportXlsx}
           >
             {exporting ? "Building 7-Tab .xlsx..." : "\u21E9 Export 7-Tab .xlsx"}
+          </button>
+          <button type="button" className="btn btn-primary" onClick={handleOpenOmStudio}>
+            Generate Institutional OM &rarr;
           </button>
         </div>
       </header>
@@ -294,7 +368,22 @@ export default function ScreenerClient({ liveData }: { liveData: ScreenerWorkspa
               className="btn btn-primary"
               onClick={() => fileInputRef.current?.click()}
             >
-              Choose VDR Files
+              Choose VDR / .xlsx / .csv
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() =>
+                applyParsedOmDeal(
+                  bueDealRaw as unknown as OmDealPackage,
+                  "Loaded staged BUE, LLC 4-Property Self-Storage Portfolio (123 Units | $825K SIA Target).",
+                )
+              }
+            >
+              Load BUE, LLC (.xlsx)
+            </button>
+            <button type="button" className="btn btn-primary" onClick={handleOpenOmStudio}>
+              Generate Institutional OM &rarr;
             </button>
             {stagedFiles.length > 0 ? (
               <button type="button" className="btn" onClick={() => setStagedFiles([])}>
